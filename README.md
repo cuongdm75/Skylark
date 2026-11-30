@@ -287,11 +287,6 @@ rclone cannot set the modification time of a file on MEGA, so the two-way sync c
 - DriveCraft finds new, deleted, and changed files on MEGA, but not a change that keeps the same file size.
 - A free MEGA account can transfer only a limited amount in some hours. When the limit is used up, the sync stops with a message, and continues at a later sync.
 
-## Google Drive
-
-Google Drive is not available yet. rclone's shared Google sign-in stops working during 2026.
-DriveCraft needs a Google sign-in of its own first. The code for Google Drive is ready (`crates/core/src/providers.rs`).
-
 ## Plan
 
 - Phase 1 (this version): one or more accounts of OneDrive, Dropbox, Box, pCloud, kDrive, HiDrive, Yandex Disk, iCloud Drive, and MEGA; one local folder for each account with selective sync; sync at an interval.
