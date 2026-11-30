@@ -59,7 +59,7 @@ DriveCraft does not write a new sync engine. It puts a simple app on top of rclo
 
 | Platform | Download | Run |
 |----------|----------|-----|
-| **Windows x64** | [DriveCraft-&lt;version&gt;-windows-x64-setup.7z](../../releases) | Run installer → launch DriveCraft |
+| **Windows x64** | [DriveCraft-windows-x64-setup.7z](../../releases) | Run installer → launch DriveCraft |
 | **Linux x64** | [DriveCraft-Linux-x64.run](../../releases) | `chmod +x` → run installer |
 | **macOS Apple Silicon** | [DriveCraft-macOS-arm64.dmg](../../releases) | Open DMG → drag to Applications |
 
