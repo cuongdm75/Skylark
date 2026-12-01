@@ -45,13 +45,13 @@ jobs:
         shell: pwsh
         run: cargo test -p drivecraft-core -p arke-remote
 
-      - name: Run targeted tests (arke-core remote::)
+      - name: Run targeted tests (arke-core remote)
         shell: pwsh
-        run: cargo test -p arke-core remote::
+        run: "cargo test -p arke-core remote::"
 
       - name: Run targeted tests (arke-app source/locale/security)
         shell: pwsh
-        run: cargo test -p arke-app --lib -- ui_code_uses_theme_tokens ui_text_comes_from_locales cloud_store::tests
+        run: "cargo test -p arke-app --lib -- ui_code_uses_theme_tokens ui_text_comes_from_locales cloud_store::tests"
 
       - name: Build release binary (arke-app)
         shell: pwsh
