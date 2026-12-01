@@ -1,0 +1,98 @@
+name: Build Windows Preview
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  build-preview:
+    name: Build & Package Windows x64 Preview
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: pwsh
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run targeted tests (drivecraft-core & arke-remote)
+        shell: pwsh
+        run: cargo test -p drivecraft-core -p arke-remote
+
+      - name: Run targeted tests (arke-core remote::)
+        shell: pwsh
+        run: cargo test -p arke-core remote::
+
+      - name: Run targeted tests (arke-app source/locale/security)
+        shell: pwsh
+        run: cargo test -p arke-app --lib -- ui_code_uses_theme_tokens ui_text_comes_from_locales cloud_store::tests
+
+      - name: Build release binary (arke-app)
+        shell: pwsh
+        run: cargo build --release -p arke-app
+
+      - name: Package portable Windows preview zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $appExe = "target\release\arke.exe"
+          if (-not (Test-Path $appExe)) {
+            throw "Expected release binary not found at $appExe"
+          }
+
+          $rcloneCandidates = Get-ChildItem -Path "target\release\build\drivecraft-core-*\out\v1.76.0\rclone.exe" -ErrorAction SilentlyContinue
+          if (-not $rcloneCandidates) {
+            throw "SHA-256-verified rclone.exe not found under target\release\build\drivecraft-core-*\out\v1.76.0\rclone.exe"
+          }
+          $rcloneExe = ($rcloneCandidates | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).FullName
+          Write-Host "Using SHA-256-verified rclone.exe: $rcloneExe"
+
+          $stageDir = "dist\Skylark-windows-x64-preview"
+          if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
+          New-Item -ItemType Directory -Path $stageDir | Out-Null
+
+          Copy-Item $appExe (Join-Path $stageDir "Skylark.exe")
+          Copy-Item $rcloneExe (Join-Path $stageDir "rclone.exe")
+          Copy-Item "README.md" (Join-Path $stageDir "README.md")
+          Copy-Item "LICENSE" (Join-Path $stageDir "LICENSE")
+          Copy-Item "THIRD_PARTY_NOTICES.md" (Join-Path $stageDir "THIRD_PARTY_NOTICES.md")
+
+          $zipPath = "dist\Skylark-windows-x64-preview.zip"
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+          Get-Item $zipPath | Format-List Name, Length, FullName
+
+      - name: Upload Windows preview artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Skylark-windows-x64-preview
+          path: dist/Skylark-windows-x64-preview.zip
+          if-no-files-found: error
+          retention-days: 30
