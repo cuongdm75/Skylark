@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 anyhow.workspace = true
+parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 base64 = "0.23"
@@ -22,5 +23,10 @@ trash = "5.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.100"
+
+[build-dependencies]
+sha2.workspace = true
+ureq = "3"
+zip.workspace = true
 
 [lints]

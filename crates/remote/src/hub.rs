@@ -17,6 +17,7 @@ use crate::dav::{DavClient, Transport};
 use crate::error::{HostKey, RemoteError, RemoteResult};
 use crate::known_hosts::KnownHosts;
 use crate::mtp::{Device, Portable};
+use crate::rclone::{CLOUD_PREVIEW_MAX, CloudBackend};
 use crate::sftp::{self, SftpConn, SshAuth};
 
 /// One SFTP request (listing a folder may take a while on slow links).
@@ -58,6 +59,8 @@ pub struct RemotesConfig {
     pub transport: Arc<dyn Transport>,
     /// Phones and other portable devices (`wpd.rs`; a fake in tests).
     pub portable: Arc<dyn Portable>,
+    /// Cloud storage accounts served through the shared `rclone rcd` daemon (`rclone.rs`).
+    pub cloud: Arc<dyn CloudBackend>,
 }
 
 type Slot = Arc<tokio::sync::Mutex<Option<Arc<SftpConn>>>>;
@@ -70,6 +73,7 @@ pub struct Remotes {
     secrets: Arc<dyn SecretStore>,
     transport: Arc<dyn Transport>,
     portable: Arc<dyn Portable>,
+    cloud: Arc<dyn CloudBackend>,
     cache_dir: PathBuf,
     /// Passwords typed this session, by origin.
     session: Mutex<HashMap<String, String>>,
@@ -123,6 +127,7 @@ impl Remotes {
             secrets: config.secrets,
             transport: config.transport,
             portable: config.portable,
+            cloud: config.cloud,
             cache_dir: config.cache_dir,
             session: Mutex::default(),
             key_files: Mutex::default(),
@@ -284,8 +289,27 @@ impl Remotes {
         self.portable.devices()
     }
 
+    /// Evicts cached cloud metadata for `account` (all folders if `path` is `None`).
+    pub fn invalidate_cloud_cache(&self, account: &str, path: Option<&str>) {
+        self.cloud.invalidate(account, path);
+    }
+
+    /// Server-side copy on the same cloud account (no download/re-upload).
+    pub fn copy_remote(&self, from: &RemoteUrl, to: &RemoteUrl) -> RemoteResult<()> {
+        if !from.scheme.is_cloud() || !from.same_origin(to) {
+            return Err(RemoteError::Server(
+                "server-side copy requires matching cloud origins".into(),
+            ));
+        }
+        let is_dir = self.stat(from)?.is_dir_like();
+        self.cloud.copy(&from.host, &from.path, &to.path, is_dir)
+    }
+
     /// Lists a folder.
     pub fn list(&self, url: &RemoteUrl) -> RemoteResult<Vec<Entry>> {
+        if url.scheme.is_cloud() {
+            return self.cloud.list(&url.host, &url.path);
+        }
         if url.scheme.is_mtp() {
             let objects = self.portable.list(&url.host, &url.path)?;
             return Ok(objects.iter().map(crate::mtp::Object::entry).collect());
@@ -302,6 +326,9 @@ impl Remotes {
 
     /// One item.
     pub fn stat(&self, url: &RemoteUrl) -> RemoteResult<Entry> {
+        if url.scheme.is_cloud() {
+            return self.cloud.stat(&url.host, &url.path);
+        }
         if url.scheme.is_mtp() {
             return Ok(self.portable.stat(&url.host, &url.path)?.entry());
         }
@@ -317,6 +344,9 @@ impl Remotes {
 
     /// Up to `len` bytes from the start of a file (text previews).
     pub fn read_head(&self, url: &RemoteUrl, len: u64) -> RemoteResult<Vec<u8>> {
+        if url.scheme.is_cloud() {
+            return self.cloud.read_head(&url.host, &url.path, len);
+        }
         if url.scheme.is_mtp() {
             let mut out = Vec::new();
             self.portable
@@ -335,6 +365,9 @@ impl Remotes {
 
     /// Creates a folder.
     pub fn mkdir(&self, url: &RemoteUrl) -> RemoteResult<()> {
+        if url.scheme.is_cloud() {
+            return self.cloud.mkdir(&url.host, &url.path);
+        }
         if url.scheme.is_mtp() {
             return Err(RemoteError::ReadOnly);
         }
@@ -361,6 +394,15 @@ impl Remotes {
 
     /// Renames or moves on the same server; never replaces an existing item.
     pub fn rename(&self, from: &RemoteUrl, to: &RemoteUrl) -> RemoteResult<()> {
+        if from.scheme.is_cloud() {
+            if !from.same_origin(to) {
+                return Err(RemoteError::Server(
+                    "cannot rename across different cloud accounts".into(),
+                ));
+            }
+            let is_dir = self.stat(from)?.is_dir_like();
+            return self.cloud.rename(&from.host, &from.path, &to.path, is_dir);
+        }
         if from.scheme.is_mtp() {
             return Err(RemoteError::ReadOnly);
         }
@@ -382,6 +424,11 @@ impl Remotes {
             return Err(RemoteError::ReadOnly);
         }
         let entry = self.stat(url)?;
+        if url.scheme.is_cloud() {
+            return self
+                .cloud
+                .delete(&url.host, &url.path, entry.kind == EntryKind::Dir);
+        }
         if url.scheme.is_dav() {
             return self
                 .dav(url)
@@ -441,6 +488,9 @@ impl Remotes {
         out: &mut dyn std::io::Write,
         sink: &dyn TransferSink,
     ) -> RemoteResult<()> {
+        if url.scheme.is_cloud() {
+            return self.cloud.download_to(&url.host, &url.path, out, sink);
+        }
         if url.scheme.is_mtp() {
             return self
                 .portable
@@ -484,7 +534,12 @@ impl Remotes {
         len: u64,
         sink: &dyn TransferSink,
     ) -> RemoteResult<()> {
-        let _ = source;
+        if url.scheme.is_cloud() {
+            let src = (!source.as_os_str().is_empty()).then_some(source);
+            return self
+                .cloud
+                .upload(&url.host, &url.path, src, reader, len, sink);
+        }
         if url.scheme.is_mtp() {
             return Err(RemoteError::ReadOnly);
         }
@@ -566,7 +621,12 @@ impl Remotes {
 
     /// Whole file into memory, through the cache (image previews, archive listings).
     pub fn read(&self, url: &RemoteUrl, max: u64) -> RemoteResult<Vec<u8>> {
-        let local = self.fetch(url, max.min(PREVIEW_MAX))?;
+        let cap = if url.scheme.is_cloud() {
+            CLOUD_PREVIEW_MAX
+        } else {
+            PREVIEW_MAX
+        };
+        let local = self.fetch(url, max.min(cap))?;
         Ok(std::fs::read(local)?)
     }
 
@@ -636,6 +696,7 @@ mod tests {
             secrets: Arc::new(crate::creds::NoSecrets),
             transport: Arc::new(NoHttp),
             portable: Arc::new(crate::mtp::NoDevices),
+            cloud: Arc::new(crate::rclone::NoCloud),
         });
         let nas = RemoteUrl::from_path(Path::new("http://u@10.0.0.5/files")).unwrap();
         let other_user = RemoteUrl::from_path(Path::new("http://v@10.0.0.5/")).unwrap();

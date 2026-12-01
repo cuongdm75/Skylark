@@ -104,7 +104,12 @@ impl Fs for RoutingFs {
     fn open(&self, path: &Path) -> io::Result<Box<dyn arke_core::fs::ReadSeek>> {
         match RemoteUrl::from_path(path) {
             Some(url) => {
-                let local = self.remotes.fetch(&url, crate::hub::PREVIEW_MAX)?;
+                let limit = if url.scheme.is_cloud() {
+                    crate::rclone::CLOUD_PREVIEW_MAX
+                } else {
+                    crate::hub::PREVIEW_MAX
+                };
+                let local = self.remotes.fetch(&url, limit)?;
                 Ok(Box::new(io::BufReader::new(std::fs::File::open(local)?)))
             }
             None => self.local.open(path),
@@ -155,6 +160,7 @@ mod tests {
             secrets: Arc::new(crate::creds::NoSecrets),
             transport: Arc::new(NoHttp),
             portable: Arc::new(crate::mtp::NoDevices),
+            cloud: Arc::new(crate::rclone::NoCloud),
         });
         let fs = RoutingFs::new(local, remotes);
         assert_eq!(

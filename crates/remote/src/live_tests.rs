@@ -40,6 +40,7 @@ fn remotes(cache: &Path) -> Arc<Remotes> {
         secrets: Arc::new(crate::creds::NoSecrets),
         transport: Arc::new(NoHttp),
         portable: Arc::new(crate::mtp::NoDevices),
+        cloud: Arc::new(crate::rclone::NoCloud),
     })
 }
 
@@ -202,6 +203,7 @@ fn browses_and_changes_a_webdav_server_over_winhttp() {
         secrets: Arc::new(crate::creds::NoSecrets),
         transport: Arc::new(crate::http::WinHttp::new().unwrap()),
         portable: Arc::new(crate::mtp::NoDevices),
+        cloud: Arc::new(crate::rclone::NoCloud),
     });
     let anonymous = RemoteUrl::from_path(Path::new(&format!("http://127.0.0.1:{port}/"))).unwrap();
     assert!(matches!(hub.list(&anonymous), Err(RemoteError::NeedsLogin)));

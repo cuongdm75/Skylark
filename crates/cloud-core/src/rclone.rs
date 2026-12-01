@@ -5,15 +5,34 @@ use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const USER: &str = "drivecraft";
+
+/// Connection details for the single shared `rclone rcd` daemon.
+///
+/// Published by [`crate::engine::EngineHandle::rclone_endpoint`] so `arke-remote`
+/// can talk to the exact same `rclone rcd` instance without spawning a second process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RcloneEndpoint {
+    /// Loopback base URL, e.g. `http://127.0.0.1:54321`.
+    pub base_url: String,
+    /// `Basic <base64>` Authorization header value.
+    pub basic_auth: String,
+    /// Monotonically increasing counter bumped on every `rclone rcd` restart.
+    pub generation: u64,
+}
+
+/// Shared, poison-free handle to the active [`RcloneEndpoint`].
+pub type SharedRcloneEndpoint = Arc<RwLock<Option<RcloneEndpoint>>>;
 
 /// Finds the rclone binary:
 /// 1. the path in the settings, if it is not empty (for tests only);
@@ -214,11 +233,15 @@ impl Rclone {
 
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let pass = random_token();
-        let child = command(binary)
-            .arg("rcd")
+        let mut cmd = command(binary);
+        cmd.arg("rcd")
             .arg("--config")
             .arg(config)
             .arg(format!("--rc-addr=127.0.0.1:{port}"))
+            .arg("--rc-serve")
+            .arg("--buffer-size=4M")
+            .arg("--transfers=2")
+            .arg("--checkers=4")
             .arg("--log-file")
             .arg(log_file)
             .arg("--log-level=INFO")
@@ -227,7 +250,11 @@ impl Rclone {
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        if std::env::var_os("GOMEMLIMIT").is_none() {
+            cmd.env("GOMEMLIMIT", "128MiB");
+        }
+        let child = cmd
             .spawn()
             .with_context(|| format!("cannot start \"{}\"", binary.display()))?;
         let mut rc = Rclone {
@@ -263,6 +290,15 @@ impl Rclone {
     /// Sends one request to the rclone API and returns the JSON response.
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
         self.client.call(method, params)
+    }
+
+    /// Connection details for sharing this `rclone rcd` instance with other components.
+    pub fn endpoint(&self, generation: u64) -> RcloneEndpoint {
+        RcloneEndpoint {
+            base_url: self.client.url.clone(),
+            basic_auth: self.client.auth.clone(),
+            generation,
+        }
     }
 
     /// The process ID of rclone.

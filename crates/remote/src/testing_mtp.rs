@@ -200,6 +200,7 @@ mod tests {
             secrets: Arc::new(crate::creds::NoSecrets),
             transport: Arc::new(NoHttp),
             portable: Arc::clone(&devices) as Arc<dyn Portable>,
+            cloud: Arc::new(crate::rclone::NoCloud),
         });
         (devices, remotes)
     }

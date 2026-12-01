@@ -9,8 +9,10 @@ publish.workspace = true
 
 [dependencies]
 arke-core.workspace = true
+drivecraft-core.workspace = true
 log.workspace = true
 parking_lot.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
 rust-i18n.workspace = true
@@ -46,6 +48,7 @@ features = [
 test-support = []
 
 [dev-dependencies]
+arke-core = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

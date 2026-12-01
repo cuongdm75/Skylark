@@ -28,6 +28,7 @@ pub mod known_hosts;
 #[cfg(test)]
 mod live_tests;
 pub mod mtp;
+pub mod rclone;
 pub mod routing;
 mod sftp;
 #[cfg(any(test, feature = "test-support"))]
@@ -41,4 +42,5 @@ pub mod wpd;
 
 pub use error::{HostKey, RemoteError, RemoteResult};
 pub use hub::{NoProgress, Remotes, RemotesConfig, TransferSink};
+pub use rclone::{CLOUD_PREVIEW_MAX, CloudBackend, NoCloud, RcloneClient};
 pub use routing::RoutingFs;

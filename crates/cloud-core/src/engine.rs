@@ -15,13 +15,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use parking_lot::RwLock;
 use serde_json::{Value, json};
 
 use crate::nextcloud::Login;
 use crate::providers::{SignIn, provider_label, provider_of_remote};
 use crate::rclone::{
-    Rclone, command as rclone_command, config_section, default_config_file, find_binary,
-    write_private,
+    Rclone, SharedRcloneEndpoint, command as rclone_command, config_section, default_config_file,
+    find_binary, write_private,
 };
 use crate::settings::{
     Account, Settings, check_local_dir, filters_match_last_resync, is_safe_relative,
@@ -73,6 +74,8 @@ pub enum Command {
     },
     /// Syncs all accounts now, one after the other.
     SyncNow,
+    /// Syncs one account now (targeted sync, e.g. after pinning/unpinning a folder).
+    SyncAccount(String),
     /// Reads the used and total storage of all accounts.
     RefreshAbout,
     /// Makes the next sync of an account a full resync. Use this after a
@@ -197,6 +200,7 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 pub struct EngineHandle {
     pub tx: Sender<Command>,
     pub rx: Receiver<Event>,
+    endpoint: SharedRcloneEndpoint,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -210,10 +214,16 @@ impl EngineHandle {
             EngineHandle {
                 tx,
                 rx,
+                endpoint: Arc::new(RwLock::new(None)),
                 thread: None,
             },
             events,
         )
+    }
+
+    /// Shared handle to the active `rclone rcd` endpoint for `arke-remote`.
+    pub fn rclone_endpoint(&self) -> SharedRcloneEndpoint {
+        Arc::clone(&self.endpoint)
     }
 
     pub fn send(&self, cmd: Command) {
@@ -236,11 +246,13 @@ pub fn spawn(notify: Notify, build_rclone: Option<PathBuf>) -> EngineHandle {
     let (cmd_tx, cmd_rx) = channel();
     let (ev_tx, ev_rx) = channel();
     let self_tx = cmd_tx.clone();
+    let endpoint: SharedRcloneEndpoint = Arc::new(RwLock::new(None));
+    let engine_endpoint = Arc::clone(&endpoint);
     let thread = thread::Builder::new()
         .name("drivecraft-engine".into())
         .spawn(move || {
             let emit = Emitter { tx: ev_tx, notify };
-            match Engine::start(emit.clone(), self_tx, build_rclone) {
+            match Engine::start(emit.clone(), self_tx, build_rclone, engine_endpoint) {
                 Ok(mut engine) => engine.run(cmd_rx),
                 Err(e) => emit.send(Event::Fatal(format!("{e:#}"))),
             }
@@ -249,6 +261,7 @@ pub fn spawn(notify: Notify, build_rclone: Option<PathBuf>) -> EngineHandle {
     EngineHandle {
         tx: cmd_tx,
         rx: ev_rx,
+        endpoint,
         thread: Some(thread),
     }
 }
@@ -278,8 +291,6 @@ enum Phase {
 
 /// The state of an account between syncs.
 struct Runtime {
-    /// The local files after the last successful sync.
-    last_files: Option<Snapshot>,
     last_sync: Option<Instant>,
     /// False after a failed sync. Then pending changes wait for the interval.
     last_ok: bool,
@@ -291,9 +302,8 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn new(account: &str) -> Runtime {
+    fn new(_account: &str) -> Runtime {
         Runtime {
-            last_files: Snapshot::load(&Settings::snapshot_file(account)),
             last_sync: None,
             last_ok: true,
             new_folders: None,
@@ -349,6 +359,8 @@ impl RunningSync {
 
 struct Engine {
     rc: Rclone,
+    endpoint: SharedRcloneEndpoint,
+    endpoint_gen: u64,
     binary: PathBuf,
     settings: Settings,
     emit: Emitter,
@@ -415,6 +427,7 @@ impl Engine {
         emit: Emitter,
         self_tx: Sender<Command>,
         build_rclone: Option<PathBuf>,
+        endpoint: SharedRcloneEndpoint,
     ) -> Result<Engine> {
         let settings = Settings::load()?;
         crate::settings::create_private_dir(&Settings::dir())?;
@@ -428,6 +441,8 @@ impl Engine {
             &Settings::session_file(),
             &rclone_env(&settings),
         )?;
+        let endpoint_gen = 1;
+        *endpoint.write() = Some(rc.endpoint(endpoint_gen));
         let version = rc.version()?;
         emit.send(Event::Started {
             rclone_version: version,
@@ -450,6 +465,8 @@ impl Engine {
             .collect();
         Ok(Engine {
             rc,
+            endpoint,
+            endpoint_gen,
             binary,
             settings,
             emit,
@@ -507,6 +524,7 @@ impl Engine {
         if let Some(sync) = &self.sync {
             let _ = self.rc.call("job/stop", json!({ "jobid": sync.job }));
         }
+        *self.endpoint.write() = None;
         // Dropping `self.rc` stops rclone.
     }
 
@@ -574,6 +592,9 @@ impl Engine {
                 for r in self.runtimes.values_mut() {
                     r.last_sync = None;
                 }
+            }
+            Command::SyncAccount(id) => {
+                self.mark_due(&id);
             }
             Command::RefreshAbout => self.refresh_about_all(),
             Command::ForceResync(id) => {
@@ -1555,6 +1576,7 @@ impl Engine {
     /// while no sync runs.
     fn restart_rclone(&mut self) {
         self.restart_rclone = false;
+        *self.endpoint.write() = None;
         self.rc.stop();
         match Rclone::start(
             &self.binary,
@@ -1564,6 +1586,8 @@ impl Engine {
             &rclone_env(&self.settings),
         ) {
             Ok(rc) => {
+                self.endpoint_gen += 1;
+                *self.endpoint.write() = Some(rc.endpoint(self.endpoint_gen));
                 self.rc = rc;
                 for r in self.runtimes.values_mut() {
                     r.last_sync = None;
@@ -2106,16 +2130,17 @@ impl Engine {
             return;
         };
         let after = take_files(account);
-        let Some(runtime) = self.runtimes.get_mut(&id) else {
+        if !self.runtimes.contains_key(&id) {
             return;
-        };
+        }
+        let last_files = Snapshot::load(&Settings::snapshot_file(&id));
         let mut changes = Vec::new();
         // The local changes since the last sync. Only the first job of a
         // sync reports all of them. A later job has a new folder selection:
         // it reports only the local files that the new selection added,
         // because they upload. The files of a folder that no longer syncs
         // are not "deleted online".
-        if let Some(last) = &runtime.last_files
+        if let Some(last) = &last_files
             && last.matches(&before.remote, &before.local_dir)
         {
             if sync.uploads_reported {
@@ -2129,6 +2154,7 @@ impl Engine {
                 ));
             }
         }
+        drop(last_files);
         sync.uploads_reported = true;
         changes.extend(diff(
             &before,
@@ -2144,7 +2170,7 @@ impl Engine {
         mark_conflicts(&mut changes, &mut sync.conflicts);
         sync.changed_count += changes.len();
         let saved = after.save(&Settings::snapshot_file(&id));
-        runtime.last_files = Some(after);
+        drop(after);
         if let Err(e) = saved {
             self.error(Some(&id), format!("Cannot save the file list: {e:#}"));
         }
@@ -2158,9 +2184,6 @@ impl Engine {
 
     /// The account or its folder changed, so the old file list is not valid.
     fn forget_files(&mut self, id: &str) {
-        if let Some(r) = self.runtimes.get_mut(id) {
-            r.last_files = None;
-        }
         let _ = fs::remove_file(Settings::snapshot_file(id));
     }
 

@@ -17,6 +17,13 @@ pub use engine::{Command, EngineHandle, Event, Notify, Prefs, Transfer, spawn};
 pub use providers::{
     Field, PROVIDERS, Provider, SignIn, available_providers, provider, provider_label,
 };
+pub use rclone::{RcloneEndpoint, SharedRcloneEndpoint};
 pub use settings::{Account, KeepState, Settings};
 pub use signin::SignInStep;
 pub use snapshot::{ChangeKind, FileChange};
+
+/// Path to the bundled rclone binary downloaded at build time, if any.
+pub const BUILD_RCLONE: Option<&str> = option_env!("DRIVECRAFT_BUILD_RCLONE");
+
+/// Pinned rclone version bundled at build time, if any.
+pub const RCLONE_VERSION: Option<&str> = option_env!("DRIVECRAFT_RCLONE_VERSION");

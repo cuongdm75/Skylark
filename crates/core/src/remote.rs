@@ -25,6 +25,8 @@ pub enum Scheme {
     Davs,
     /// A phone or other portable device on this PC, over Windows Portable Devices (`mtp://`).
     Mtp,
+    /// A cloud storage account served through Skylark's shared `rclone rcd` (`cloud://`).
+    Cloud,
 }
 
 impl Scheme {
@@ -34,8 +36,8 @@ impl Scheme {
             Self::Sftp => 22,
             Self::Dav => 80,
             Self::Davs => 443,
-            // No port: a device on this PC.
-            Self::Mtp => 0,
+            // No port: a device or local daemon on this PC.
+            Self::Mtp | Self::Cloud => 0,
         }
     }
 
@@ -46,6 +48,7 @@ impl Scheme {
             Self::Dav => "http",
             Self::Davs => "https",
             Self::Mtp => "mtp",
+            Self::Cloud => "cloud",
         }
     }
 
@@ -59,12 +62,18 @@ impl Scheme {
         matches!(self, Self::Mtp)
     }
 
+    /// A cloud storage account served through `rclone rcd`.
+    pub const fn is_cloud(self) -> bool {
+        matches!(self, Self::Cloud)
+    }
+
     fn parse(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
             "sftp" | "ssh" => Some(Self::Sftp),
             "http" | "dav" | "webdav" => Some(Self::Dav),
             "https" | "davs" | "webdavs" => Some(Self::Davs),
             "mtp" => Some(Self::Mtp),
+            "cloud" => Some(Self::Cloud),
             _ => None,
         }
     }
@@ -175,6 +184,20 @@ impl RemoteUrl {
         };
         if host.is_empty() || host.contains(['/', '\\', '@', ' ']) {
             return None;
+        }
+        if scheme.is_cloud() {
+            // Cloud URLs name a local rclone account ID only: no user, no port, no IPv6
+            // brackets, and no rclone connection-string syntax (`:`, `,`, `[`, `]`, `..`, etc.).
+            if user.is_some()
+                || port.is_some()
+                || host_port.starts_with('[')
+                || host.starts_with('-')
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return None;
+            }
         }
         let port = match port {
             None | Some("") => scheme.default_port(),
@@ -350,6 +373,33 @@ mod tests {
             "mtp://pixel-7-3fa2c1"
         );
         assert!(u.scheme.is_mtp() && !u.scheme.is_dav());
+    }
+
+    /// A cloud account: the account ID as host, no user or port, folders as the path.
+    #[test]
+    fn parses_cloud_urls_and_rejects_crafted_account_ids() {
+        let u = url("cloud://onedrive-2/Docs/Report.pdf");
+        assert_eq!(u.scheme, Scheme::Cloud);
+        assert_eq!(u.user, None);
+        assert_eq!(u.host, "onedrive-2");
+        assert_eq!(u.port, 0);
+        assert_eq!(u.path, "/Docs/Report.pdf");
+        assert_eq!(u.to_string(), "cloud://onedrive-2/Docs/Report.pdf");
+        assert_eq!(url("cloud://OneDrive/").to_string(), "cloud://onedrive");
+        assert!(u.scheme.is_cloud() && !u.scheme.is_dav() && !u.scheme.is_mtp());
+
+        for bad in [
+            "cloud://user@onedrive/a",
+            "cloud://onedrive:8080/a",
+            "cloud://:local:/etc",
+            "cloud://onedrive,shared_with_me=true/a",
+            "cloud://[onedrive]/a",
+            "cloud://../a",
+            "cloud://-onedrive/a",
+            "cloud://",
+        ] {
+            assert!(RemoteUrl::from_path(Path::new(bad)).is_none(), "{bad}");
+        }
     }
 
     #[test]
