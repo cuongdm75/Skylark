@@ -22,3 +22,5 @@ trash = "5.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.100"
+
+[lints]
