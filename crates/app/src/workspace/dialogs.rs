@@ -9,17 +9,19 @@ use gpui::{AppContext as _, Context, Entity, Subscription, Window};
 
 use super::{Workspace, reopen_path_after_sign_in};
 use crate::archive_password::{ArchivePasswordDialog, ArchivePasswordEvent, PasswordAsk};
+use crate::cloud_dialog::{CloudDialog, CloudDialogEvent, CloudDialogKind};
 use crate::explorer::Explorer;
 use crate::net_dialog::{NetDialog, NetDialogEvent, NetDialogKind};
 use crate::settings::SettingsStore;
 
-/// The window's dialogs: the network dialog and the archive password dialog while they are open,
-/// and the archives waiting for theirs. Only this module opens and closes them; the window draws
-/// them through [`Dialogs::net`] and [`Dialogs::archive_password`].
+/// The window's dialogs: the network dialog, cloud dialog, and the archive password dialog while
+/// they are open, and the archives waiting for theirs. Only this module opens and closes them.
 #[derive(Default)]
 pub(super) struct Dialogs {
     /// Network login/connect dialog.
     net: Option<NetDialogSlot>,
+    /// Cloud account auth / sign-out dialog.
+    cloud: Option<CloudDialogSlot>,
     /// An archive's password, asked when extracting it (#346).
     archive_password: Option<ArchivePasswordSlot>,
     /// Further archives asking for their password while that dialog is open (several extracted
@@ -33,12 +35,23 @@ impl Dialogs {
         self.net.as_ref().map(|slot| slot.dialog.clone())
     }
 
+    /// The cloud auth/sign-out dialog, while it is open.
+    pub(super) fn cloud(&self) -> Option<Entity<CloudDialog>> {
+        self.cloud.as_ref().map(|slot| slot.dialog.clone())
+    }
+
     /// The archive password dialog, while it is open.
     pub(super) fn archive_password(&self) -> Option<Entity<ArchivePasswordDialog>> {
         self.archive_password
             .as_ref()
             .map(|slot| slot.dialog.clone())
     }
+}
+
+/// Open cloud modal dialog.
+struct CloudDialogSlot {
+    dialog: Entity<CloudDialog>,
+    _events: Subscription,
 }
 
 /// Open archive password dialog, and the pane and archive it extracts.
@@ -191,6 +204,34 @@ impl Workspace {
                 view.update(cx, |v, cx| v.navigate(path, arke_core::NavKind::New, cx));
             }
         }
+        cx.notify();
+    }
+
+    /// Opens Skylark's Cloud authentication or sign-out dialog.
+    pub(crate) fn open_cloud_dialog(
+        &mut self,
+        kind: CloudDialogKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dialog = cx.new(|cx| CloudDialog::new(kind, window, cx));
+        let events = cx.subscribe_in(&dialog, window, Self::on_cloud_dialog);
+        self.dialogs.cloud = Some(CloudDialogSlot {
+            dialog,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn on_cloud_dialog(
+        &mut self,
+        _: &Entity<CloudDialog>,
+        _: &CloudDialogEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dialogs.cloud = None;
+        self.focus_active(window, cx);
         cx.notify();
     }
 

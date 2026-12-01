@@ -42,6 +42,8 @@ pub(super) struct Pages {
     pub(super) homes: Vec<super::home_page::HomeView>,
     /// Open What's new page.
     pub(super) whats_new: Option<super::whats_new_page::WhatsNewView>,
+    /// Open Cloud page (Overview, Activity, Account).
+    pub(super) cloud: Option<super::cloud_page::CloudPage>,
     /// The tab a page tab is being opened from, until the page takes it as its opener.
     opener: Option<EntityId>,
 }
@@ -53,6 +55,7 @@ pub(super) enum PageKind {
     Recycle,
     Home,
     WhatsNew,
+    Cloud,
 }
 
 impl PageKind {
@@ -62,6 +65,7 @@ impl PageKind {
             Self::Recycle => rust_i18n::t!("recycle.title"),
             Self::Home => rust_i18n::t!("home.title"),
             Self::WhatsNew => rust_i18n::t!("whats_new.title"),
+            Self::Cloud => rust_i18n::t!("cloud.title"),
         };
         title.into_owned()
     }
@@ -72,6 +76,7 @@ impl PageKind {
             Self::Recycle => Icon::Trash,
             Self::Home => Icon::KfHome,
             Self::WhatsNew => Icon::Bolt,
+            Self::Cloud => Icon::Cloud,
         }
     }
 }
@@ -91,6 +96,9 @@ impl Pages {
         }
         if self.whats_new.as_ref().is_some_and(|p| owns(&p.owner)) {
             return Some(PageKind::WhatsNew);
+        }
+        if self.cloud.as_ref().is_some_and(|p| owns(&p.owner)) {
+            return Some(PageKind::Cloud);
         }
         None
     }
@@ -116,6 +124,9 @@ impl Pages {
         {
             self.whats_new = None;
         }
+        if self.cloud.as_ref().is_some_and(|p| p.owner.view == view) {
+            self.cloud = None;
+        }
     }
 
     /// The pages `view` owns stay open over `path`, the folder it was moved to. Returns whether
@@ -126,6 +137,7 @@ impl Pages {
             self.settings.as_mut().map(|p| &mut p.owner),
             self.recycle.as_mut().map(|p| &mut p.owner),
             self.whats_new.as_mut().map(|p| &mut p.owner),
+            self.cloud.as_mut().map(|p| &mut p.owner),
         ];
         let mut covered = false;
         for owner in homes.chain(owners.into_iter().flatten()) {
@@ -310,6 +322,8 @@ impl Workspace {
             self.pages.recycle.take().map(|p| p.owner)
         } else if self.whats_new_open() {
             self.pages.whats_new.take().map(|p| p.owner)
+        } else if self.cloud_open() {
+            self.pages.cloud.take().map(|p| p.owner)
         } else {
             None
         }
@@ -317,7 +331,11 @@ impl Workspace {
 
     /// Whether a page covers the active tab.
     pub(super) fn page_shown(&self) -> bool {
-        self.home_open() || self.settings_open() || self.recycle_open() || self.whats_new_open()
+        self.home_open()
+            || self.settings_open()
+            || self.recycle_open()
+            || self.whats_new_open()
+            || self.cloud_open()
     }
 
     /// Whether the page is visible, i.e. the active tab owns it.
@@ -361,6 +379,9 @@ impl Workspace {
         }
         if self.whats_new_open() {
             return self.whats_new_focus(cx);
+        }
+        if self.cloud_open() {
+            return self.cloud_focus();
         }
         None
     }
@@ -410,6 +431,7 @@ impl Workspace {
         let existing = match kind {
             PageKind::Settings => self.pages.settings.as_ref().map(|p| &p.owner),
             PageKind::Recycle => self.pages.recycle.as_ref().map(|p| &p.owner),
+            PageKind::Cloud => self.pages.cloud.as_ref().map(|p| &p.owner),
             PageKind::Home | PageKind::WhatsNew => None,
         };
         if let Some(ix) = existing.and_then(|owner| self.tab_of(owner)) {
@@ -423,6 +445,7 @@ impl Workspace {
             PageKind::Home => self.open_home_fresh(true, true, window, cx),
             PageKind::Settings => self.open_settings(&super::OpenSettings, window, cx),
             PageKind::Recycle => self.open_recycle(true, window, cx),
+            PageKind::Cloud => self.open_cloud_overview(true, window, cx),
             PageKind::WhatsNew => return,
         }
         // The page took the tab it opened as the active one: the tab that was shown comes back.

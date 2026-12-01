@@ -256,6 +256,18 @@ pub(super) enum SidebarAction {
     FormatDrive(PathBuf),
     /// Windows' Disk Cleanup for a drive.
     DiskCleanup(PathBuf),
+    /// Opens the Add Cloud Account modal.
+    AddCloudAccount,
+    /// Opens the Cloud Overview page.
+    OpenCloudOverview,
+    /// Opens a cloud account's Folders & Account management page.
+    OpenCloudAccount(String),
+    /// Opens `cloud://<account-id>/` virtual view in the active tab.
+    BrowseCloudOnline(String),
+    /// Opens the account's local synced folder in the active tab.
+    OpenCloudLocal(String),
+    /// Triggers per-account sync (`Command::SyncAccount`).
+    SyncCloudAccount(String),
 }
 
 /// One row of a sidebar or Home menu.
@@ -325,6 +337,12 @@ const fn menu_glyph(action: &SidebarAction) -> Option<Icon> {
         | A::ToggleFollow(false)
         | A::CloseOtherTabs(_)
         | A::CloseAllTabs => return None,
+        A::AddCloudAccount => Icon::Plus,
+        A::OpenCloudOverview => Icon::Cloud,
+        A::OpenCloudAccount(_) => Icon::Settings,
+        A::BrowseCloudOnline(_) => Icon::Globe,
+        A::OpenCloudLocal(_) => Icon::Folder,
+        A::SyncCloudAccount(_) => Icon::Refresh,
     })
 }
 
@@ -398,6 +416,12 @@ const fn menu_group(action: &SidebarAction) -> u8 {
         A::Unsplit(_) | A::CloseSide(_) => 6,
         A::WindowMinimize | A::WindowMaximize | A::WindowRestore | A::WindowClose => 7,
         A::OpenSettings => 8,
+        A::AddCloudAccount
+        | A::OpenCloudOverview
+        | A::OpenCloudAccount(_)
+        | A::BrowseCloudOnline(_)
+        | A::OpenCloudLocal(_)
+        | A::SyncCloudAccount(_) => 2,
         A::ShelfToHere { .. } => 9,
         A::ShelfClear | A::ShelfRemove(_) => 10,
         A::HistoryJump { .. } | A::TimelineStep { .. } => 11,
@@ -1164,6 +1188,7 @@ fn section_id(section: SidebarSection) -> (&'static str, SharedString) {
         // Kept from when the heading only labelled the pinned list.
         SidebarSection::Favorites => ("pin-list-label", t!("sidebar.favorites")),
         SidebarSection::ThisPc => ("this-pc-header", t!("sidebar.this_pc")),
+        SidebarSection::Cloud => ("cloud-header", t!("sidebar.cloud")),
         SidebarSection::Network => ("network-header", t!("sidebar.network")),
         // The Shelf's row, not a heading; the name is what the menu of the empty space lists.
         SidebarSection::Shelf => ("shelf-row", t!("shelf.title")),
@@ -1178,6 +1203,7 @@ const fn section_icon(section: SidebarSection) -> Icon {
         SidebarSection::Home => Icon::KfHome,
         SidebarSection::Favorites => Icon::Pin,
         SidebarSection::ThisPc => Icon::Drive,
+        SidebarSection::Cloud => Icon::Cloud,
         SidebarSection::Network => Icon::Globe,
         SidebarSection::Shelf => Icon::Shelf,
     }
@@ -1185,11 +1211,12 @@ const fn section_icon(section: SidebarSection) -> Icon {
 
 /// The sections that can be hidden (#323, #387), in the order the menu of the sidebar's empty
 /// space lists them.
-const HIDEABLE: [SidebarSection; 5] = [
+const HIDEABLE: [SidebarSection; 6] = [
     SidebarSection::Home,
     SidebarSection::Favorites,
     SidebarSection::Shelf,
     SidebarSection::ThisPc,
+    SidebarSection::Cloud,
     SidebarSection::Network,
 ];
 
@@ -2573,11 +2600,20 @@ impl Workspace {
         }
         let current = self.sidebar_here(cx);
         let places = Arc::clone(&self.active_view().read(cx).places);
-        let (this_pc_collapsed, this_pc_hidden, network_collapsed, network_hidden) = {
+        let (
+            this_pc_collapsed,
+            this_pc_hidden,
+            cloud_collapsed,
+            cloud_hidden,
+            network_collapsed,
+            network_hidden,
+        ) = {
             let settings = &SettingsStore::global(cx).read(cx).settings;
             (
                 settings.is_collapsed(SidebarSection::ThisPc),
                 settings.is_hidden(SidebarSection::ThisPc),
+                settings.is_collapsed(SidebarSection::Cloud),
+                settings.is_hidden(SidebarSection::Cloud),
                 settings.is_collapsed(SidebarSection::Network),
                 settings.is_hidden(SidebarSection::Network),
             )
@@ -2615,6 +2651,10 @@ impl Workspace {
                 self.render_this_pc(&places, current.as_deref(), network_hidden, &mut items, cx);
                 self.drop_in(SidebarSection::ThisPc, &mut items, start);
             }
+        }
+        // Integrated Skylark Cloud accounts section.
+        if !cloud_hidden {
+            self.render_cloud_section(current.as_deref(), cloud_collapsed, &mut items, cx);
         }
         // Hidden (#387): no heading, rows or add button.
         if !network_hidden {
@@ -2935,6 +2975,270 @@ impl Workspace {
 
     /// Network section: header (with map drive button), network drives, and recently opened shares.
     /// Shares are not contacted until clicked.
+    /// Renders the integrated Skylark Cloud accounts section in the sidebar.
+    fn render_cloud_section(
+        &self,
+        current: Option<&Path>,
+        collapsed: bool,
+        out: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        use arke_ui::components::ProgressBar;
+        use crate::cloud_store::{CloudStatus, CloudStore, format_cloud_bytes};
+
+        if !out.is_empty() {
+            out.push(section_rule(section_id(SidebarSection::Cloud).0));
+        }
+        let add_btn = div()
+            .id("cloud-sidebar-add")
+            .flex_none()
+            .size(theme::s_24())
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme::r_4())
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::wash()))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.run_sidebar_action(SidebarAction::AddCloudAccount, window, cx);
+            }))
+            .child(
+                svg()
+                    .path(Icon::Plus.path())
+                    .size(theme::icon_sm())
+                    .text_color(theme::text_muted()),
+            )
+            .into_any_element();
+
+        let overview_btn = div()
+            .id("cloud-sidebar-overview")
+            .flex_none()
+            .size(theme::s_24())
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme::r_4())
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::wash()))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.run_sidebar_action(SidebarAction::OpenCloudOverview, window, cx);
+            }))
+            .child(
+                svg()
+                    .path(Icon::Settings.path())
+                    .size(theme::icon_sm())
+                    .text_color(theme::text_muted()),
+            )
+            .into_any_element();
+
+        out.push(
+            self.section_header(
+                SidebarSection::Cloud,
+                collapsed,
+                vec![overview_btn, add_btn],
+                cx,
+            )
+            .into_any_element(),
+        );
+        if collapsed {
+            return;
+        }
+
+        let Some(store_entity) = CloudStore::global(cx) else {
+            return;
+        };
+        let store = store_entity.read(cx);
+        let accounts: Vec<_> = store
+            .accounts()
+            .iter()
+            .map(|a| {
+                (
+                    a.id.clone(),
+                    a.name.clone(),
+                    a.local_dir.clone(),
+                    store.account_status(&a.id),
+                    store.storage.get(&a.id).copied(),
+                    store.prefers_local(&a.id),
+                )
+            })
+            .collect();
+
+        if accounts.is_empty() {
+            out.push(
+                div()
+                    .id("cloud-sidebar-empty-add")
+                    .h(theme::h_row_side())
+                    .px(theme::s_8())
+                    .rounded(theme::r_row())
+                    .flex()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::wash()))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.run_sidebar_action(SidebarAction::AddCloudAccount, window, cx);
+                    }))
+                    .child(
+                        svg()
+                            .path(Icon::Plus.path())
+                            .size(theme::icon())
+                            .text_color(theme::text_muted()),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::fs_13())
+                            .text_color(theme::text_muted())
+                            .truncate()
+                            .child(t!("cloud.add_account").into_owned()),
+                    )
+                    .into_any_element(),
+            );
+            return;
+        }
+
+        for (id, name, local_dir, status, storage, prefer_local) in accounts {
+            let online_url = CloudStore::cloud_url(&id, "");
+            let active = current.is_some_and(|c| c == online_url || c == local_dir);
+            let (icon, status_color) = match status {
+                CloudStatus::Syncing { .. } => (Icon::CloudSyncing, theme::syncing()),
+                CloudStatus::Error(_) | CloudStatus::SignIn => (Icon::CloudError, theme::danger()),
+                CloudStatus::ChooseFolders => (Icon::Cloud, theme::diff_changed()),
+                CloudStatus::UpToDate => (Icon::Cloud, theme::synced()),
+                CloudStatus::Starting => (Icon::Cloud, theme::text_subtle()),
+            };
+            let id_click = id.clone();
+            let id_toggle = id.clone();
+            let id_menu = id.clone();
+
+            let mut row_el = div()
+                .id(SharedString::from(format!("cloud-account-row-{id}")))
+                .px(theme::s_8())
+                .py(theme::s_4())
+                .rounded(theme::r_row())
+                .flex()
+                .flex_col()
+                .gap(theme::s_2())
+                .cursor_pointer()
+                .when(active, |d| d.bg(theme::here_fill()))
+                .hover(|s| s.bg(theme::wash()))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    let action = if prefer_local {
+                        SidebarAction::OpenCloudLocal(id_click.clone())
+                    } else {
+                        SidebarAction::BrowseCloudOnline(id_click.clone())
+                    };
+                    this.run_sidebar_action(action, window, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        let items = vec![
+                            row(
+                                t!("cloud.browse_online"),
+                                SidebarAction::BrowseCloudOnline(id_menu.clone()),
+                            ),
+                            row(
+                                t!("cloud.open_local"),
+                                SidebarAction::OpenCloudLocal(id_menu.clone()),
+                            ),
+                            row(
+                                t!("cloud.manage_account"),
+                                SidebarAction::OpenCloudAccount(id_menu.clone()),
+                            ),
+                            row(
+                                t!("cloud.sync_now"),
+                                SidebarAction::SyncCloudAccount(id_menu.clone()),
+                            ),
+                        ];
+                        this.open_sidebar_menu(event.position, items, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme::s_6())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(theme::s_6())
+                                .min_w_0()
+                                .child(
+                                    svg()
+                                        .path(icon.path())
+                                        .size(theme::icon())
+                                        .text_color(status_color),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme::fs_13())
+                                        .text_color(theme::text())
+                                        .truncate()
+                                        .child(name),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("cloud-mode-toggle-{id}")))
+                                .flex_none()
+                                .size(theme::s_20())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(theme::r_4())
+                                .hover(|s| s.bg(theme::wash_strong()))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(s) = CloudStore::global(cx) {
+                                        s.update(cx, |s, cx| s.toggle_prefer_local(&id_toggle, cx));
+                                    }
+                                })
+                                .child(
+                                    svg()
+                                        .path(if prefer_local {
+                                            Icon::Folder.path()
+                                        } else {
+                                            Icon::Globe.path()
+                                        })
+                                        .size(theme::icon_sm())
+                                        .text_color(theme::text_subtle()),
+                                ),
+                        ),
+                );
+
+            if let Some((used, total)) = storage {
+                let frac = if total > 0 {
+                    (used as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                row_el = row_el.child(
+                    div()
+                        .pl(theme::s_20())
+                        .flex()
+                        .items_center()
+                        .gap(theme::s_6())
+                        .child(ProgressBar::new(Some(frac)).height(usage_bar_h()).storage(true))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(theme::fs_11())
+                                .text_color(theme::text_subtle())
+                                .child(format!(
+                                    "{}/{}",
+                                    format_cloud_bytes(used),
+                                    format_cloud_bytes(total)
+                                )),
+                        ),
+                );
+            }
+
+            out.push(row_el.into_any_element());
+        }
+    }
+
     fn render_network(
         &self,
         places: &[Place],
@@ -4260,6 +4564,44 @@ impl Workspace {
                 self.unsplit(ix, keep, window, cx);
             }
             SidebarAction::CloseSide(ix) => self.close_side(ix, window, cx),
+            SidebarAction::AddCloudAccount => {
+                self.open_cloud_dialog(
+                    crate::cloud_dialog::CloudDialogKind::AddAccount,
+                    window,
+                    cx,
+                );
+            }
+            SidebarAction::OpenCloudOverview => {
+                self.open_cloud_overview(false, window, cx);
+            }
+            SidebarAction::OpenCloudAccount(id) => {
+                self.open_cloud_account(id, false, window, cx);
+            }
+            SidebarAction::BrowseCloudOnline(id) => {
+                let path = crate::cloud_store::CloudStore::cloud_url(&id, "");
+                self.clear_pages_here();
+                let view = self.active_view().clone();
+                view.update(cx, |e, cx| e.navigate(path, arke_core::NavKind::New, cx));
+                self.focus_active(window, cx);
+            }
+            SidebarAction::OpenCloudLocal(id) => {
+                let dir = crate::cloud_store::CloudStore::global(cx)
+                    .and_then(|s| s.read(cx).account(&id).map(|a| a.local_dir.clone()));
+                if let Some(dir) = dir {
+                    let _ = std::fs::create_dir_all(&dir);
+                    self.clear_pages_here();
+                    let view = self.active_view().clone();
+                    view.update(cx, |e, cx| e.navigate(dir, arke_core::NavKind::New, cx));
+                    self.focus_active(window, cx);
+                }
+            }
+            SidebarAction::SyncCloudAccount(id) => {
+                if let Some(store) = crate::cloud_store::CloudStore::global(cx) {
+                    store
+                        .read(cx)
+                        .send(drivecraft_core::Command::SyncAccount(id));
+                }
+            }
             SidebarAction::MapDrive => {
                 // Free drive letters (D to Z), derived from the drives already listed instead of asking the system.
                 let used: Vec<char> = self

@@ -192,6 +192,10 @@ pub(crate) enum MenuCommand {
     ToggleSearchNetwork,
     /// Cloud files: free up space (online-only).
     FreeUpSpace,
+    /// Skylark Cloud: trigger immediate sync for this account.
+    CloudSyncNow,
+    /// Skylark Cloud: open provider web portal in default browser.
+    CloudOpenInBrowser,
     /// Put the targets on the shelf.
     AddToShelf,
     /// Split view, from the pane row's "⋯": synchronized browsing on or off.
@@ -259,6 +263,8 @@ const fn glyph_for(command: MenuCommand) -> Option<Icon> {
         C::OpenFileLocation | C::GoToLinkTarget => Icon::Folder,
         C::ToggleSearchNetwork | C::SearchInFolder => Icon::Search,
         C::FreeUpSpace => Icon::Cloud,
+        C::CloudSyncNow => Icon::Refresh,
+        C::CloudOpenInBrowser => Icon::External,
         C::AddToShelf => Icon::Shelf,
         C::ToggleSync => Icon::Link,
         C::ToggleCompare => Icon::Compare,
@@ -1760,6 +1766,15 @@ impl Explorer {
         };
         let apps = open_with_list(&SettingsStore::global(cx).read(cx).settings);
         let cloud = self.cloud_state(&targets);
+        let skylark_cloud_kept = targets.first().and_then(|(p, _)| {
+            let store = crate::cloud_store::CloudStore::global(cx)?;
+            let s = store.read(cx);
+            let (account_id, rel) = s.resolve_cloud_or_local(p)?;
+            let kept = s
+                .keep_state(&account_id, &rel)
+                .is_some_and(drivecraft_core::KeepState::is_on);
+            Some(kept)
+        });
         // A single folder can be added to or removed from whole-PC search (network: add, local:
         // exclude).
         let net_search = match targets.as_slice() {
@@ -1774,7 +1789,9 @@ impl Explorer {
             _ => None,
         };
         let mut entries = self.build_menu(&targets, pinned, (undo, redo), &apps, net_search);
-        if let Some(kept) = cloud {
+        if let Some(kept) = skylark_cloud_kept {
+            add_skylark_cloud_items(&mut entries, kept);
+        } else if let Some(kept) = cloud {
             add_cloud_items(&mut entries, kept);
         }
         // The order dragged to in Settings › Context menu (#263); the built-in one as built.
@@ -2702,23 +2719,68 @@ impl Explorer {
             }
             C::RevealInExplorer => self.reveal_in_explorer(&targets),
             C::KeepOnDevice | C::FreeUpSpace => {
-                let pin = match (command, self.cloud_state(&targets)) {
-                    (C::FreeUpSpace, _) => crate::shell::CloudPin::Free,
-                    (_, Some(true)) => crate::shell::CloudPin::Default,
-                    _ => crate::shell::CloudPin::Keep,
-                };
-                let paths: Vec<PathBuf> = targets.iter().map(|(p, _)| p.clone()).collect();
-                let shell = Arc::clone(&self.services.shell);
-                let tx = self.events_tx.clone();
-                spawn_thread("cloud-pin", move || {
-                    if let Err(e) = shell.set_cloud_pin(&paths, pin) {
-                        let _ = tx.send(AppEvent::Notice(Err(t!(
-                            "error.cloud_pin_failed",
-                            error = e
-                        )
-                        .into_owned())));
+                let keep = command == C::KeepOnDevice;
+                let mut handled_by_skylark = false;
+                if let Some(store) = crate::cloud_store::CloudStore::global(cx) {
+                    let s = store.read(cx);
+                    for (path, _) in &targets {
+                        if let Some((account, rel)) = s.resolve_cloud_or_local(path) {
+                            if !rel.is_empty() {
+                                s.send(drivecraft_core::Command::SetKeep {
+                                    account,
+                                    path: rel,
+                                    keep,
+                                });
+                            }
+                            handled_by_skylark = true;
+                        }
                     }
-                });
+                }
+                if !handled_by_skylark {
+                    let pin = match (command, self.cloud_state(&targets)) {
+                        (C::FreeUpSpace, _) => crate::shell::CloudPin::Free,
+                        (_, Some(true)) => crate::shell::CloudPin::Default,
+                        _ => crate::shell::CloudPin::Keep,
+                    };
+                    let paths: Vec<PathBuf> = targets.iter().map(|(p, _)| p.clone()).collect();
+                    let shell = Arc::clone(&self.services.shell);
+                    let tx = self.events_tx.clone();
+                    spawn_thread("cloud-pin", move || {
+                        if let Err(e) = shell.set_cloud_pin(&paths, pin) {
+                            let _ = tx.send(AppEvent::Notice(Err(t!(
+                                "error.cloud_pin_failed",
+                                error = e
+                            )
+                            .into_owned())));
+                        }
+                    });
+                }
+            }
+            C::CloudSyncNow => {
+                if let Some(store) = crate::cloud_store::CloudStore::global(cx) {
+                    let s = store.read(cx);
+                    if let Some((account, _)) = targets
+                        .first()
+                        .and_then(|(p, _)| s.resolve_cloud_or_local(p))
+                    {
+                        s.send(drivecraft_core::Command::SyncAccount(account));
+                    } else {
+                        s.send(drivecraft_core::Command::SyncNow);
+                    }
+                }
+            }
+            C::CloudOpenInBrowser => {
+                if let Some(store) = crate::cloud_store::CloudStore::global(cx) {
+                    let s = store.read(cx);
+                    if let Some((account_id, _)) = targets
+                        .first()
+                        .and_then(|(p, _)| s.resolve_cloud_or_local(p))
+                        && let Some(acc) = s.account(&account_id)
+                        && let Some(url) = crate::cloud_store::provider_web_url(&acc.provider)
+                    {
+                        crate::cloud_store::open_web_url(url);
+                    }
+                }
             }
             C::OpenTerminal => self.open_terminal(&targets),
             C::Compress => self.start_compress(&targets, cx),
@@ -4604,7 +4666,10 @@ fn pref_key(entry: &MenuEntry) -> Option<&'static str> {
             | C::SortBy(_)
             | C::SortDirection(_)
             | C::Refresh => Some("view"),
-            C::KeepOnDevice | C::FreeUpSpace => Some("cloud"),
+            C::KeepOnDevice
+            | C::FreeUpSpace
+            | C::CloudSyncNow
+            | C::CloudOpenInBrowser => Some("cloud"),
             C::AddToShelf => Some("shelf"),
             C::MoveToNewFolder => Some("move_new_folder"),
             _ => None,
@@ -4646,8 +4711,6 @@ const fn local_only(command: &MenuCommand) -> bool {
             | C::Properties
             | C::OpenWith(_)
             | C::Shell(_)
-            | C::KeepOnDevice
-            | C::FreeUpSpace
             | C::ChooseApp
             | C::OpenFileLocation
             | C::ToggleSearchNetwork
@@ -4846,6 +4909,52 @@ fn add_cloud_items(entries: &mut Vec<MenuEntry>, kept: bool) {
         row.glyph = glyph_for(MenuCommand::FreeUpSpace);
     }
     entries.splice(at..at, [keep, free, MenuEntry::Separator]);
+}
+
+/// Items for Skylark Cloud folders (`cloud://<id>/...` or DriveCraft local sync folders):
+/// "Always keep on this device", "Free up space", "Sync now", and "Open in browser".
+fn add_skylark_cloud_items(entries: &mut Vec<MenuEntry>, kept: bool) {
+    let at = entries
+        .iter()
+        .position(|e| matches!(e, MenuEntry::Item(i) if i.command == MenuCommand::CopyPath))
+        .unwrap_or(entries.len());
+    let mut keep = item(
+        lab("keep", t!("menu.keep_on_device")),
+        None,
+        MenuCommand::KeepOnDevice,
+    );
+    if let MenuEntry::Item(row) = &mut keep {
+        row.checked = kept;
+        row.glyph = glyph_for(MenuCommand::KeepOnDevice);
+    }
+    let mut free = item(
+        lab("free", t!("menu.free_up_space")),
+        None,
+        MenuCommand::FreeUpSpace,
+    );
+    if let MenuEntry::Item(row) = &mut free {
+        row.glyph = glyph_for(MenuCommand::FreeUpSpace);
+    }
+    let mut sync_now = item(
+        lab("cloud_sync", t!("cloud.sync_now")),
+        None,
+        MenuCommand::CloudSyncNow,
+    );
+    if let MenuEntry::Item(row) = &mut sync_now {
+        row.glyph = glyph_for(MenuCommand::CloudSyncNow);
+    }
+    let mut open_web = item(
+        lab("cloud_web", t!("cloud.open_in_browser")),
+        None,
+        MenuCommand::CloudOpenInBrowser,
+    );
+    if let MenuEntry::Item(row) = &mut open_web {
+        row.glyph = glyph_for(MenuCommand::CloudOpenInBrowser);
+    }
+    entries.splice(
+        at..at,
+        [keep, free, sync_now, open_web, MenuEntry::Separator],
+    );
 }
 
 fn more_options() -> MenuEntry {

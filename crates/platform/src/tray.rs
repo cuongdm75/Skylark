@@ -12,4 +12,8 @@ pub enum TrayCommand {
     Quit,
     /// Show the update that was found (its notes and Download)
     Update,
+    /// Trigger an immediate sync of all configured cloud accounts.
+    CloudSyncNow,
+    /// Open the root local Cloud sync folder in Skylark.
+    CloudOpenFolder,
 }

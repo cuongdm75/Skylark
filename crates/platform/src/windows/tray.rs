@@ -37,6 +37,8 @@ const MENU_OPEN: usize = 1;
 const MENU_QUIT: usize = 2;
 const MENU_TAKEOVER: usize = 3;
 const MENU_UPDATE: usize = 4;
+const MENU_CLOUD_SYNC: usize = 5;
+const MENU_CLOUD_FOLDER: usize = 6;
 
 /// The menu's words, in the user's language when the menu opens.
 pub struct Labels {
@@ -44,6 +46,10 @@ pub struct Labels {
     pub open: String,
     /// Switches "Open folders in Arke" on or off.
     pub takeover: String,
+    /// Triggers immediate cloud sync.
+    pub cloud_sync: String,
+    /// Opens the root cloud folder.
+    pub cloud_folder: String,
     /// Quits Arke.
     pub quit: String,
     /// Shows the update that was found; `None` when there is none.
@@ -227,6 +233,8 @@ fn show_menu(hwnd: HWND) {
     let labels = labels(UPDATE.lock().as_deref());
     let open = wide(&labels.open);
     let takeover = wide(&labels.takeover);
+    let cloud_sync = wide(&labels.cloud_sync);
+    let cloud_folder = wide(&labels.cloud_folder);
     let quit = wide(&labels.quit);
     let update: Option<Vec<u16>> = labels.update.as_deref().map(wide);
     // SAFETY: a new popup menu; nothing is passed.
@@ -261,6 +269,25 @@ fn show_menu(hwnd: HWND) {
     };
     // SAFETY: the menu is ours.
     let _ = unsafe { AppendMenuW(*menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+    // SAFETY: the menu is ours; the strings outlive the calls.
+    let _ = unsafe {
+        AppendMenuW(
+            *menu,
+            MF_STRING,
+            MENU_CLOUD_SYNC,
+            PCWSTR(cloud_sync.as_ptr()),
+        )
+    };
+    let _ = unsafe {
+        AppendMenuW(
+            *menu,
+            MF_STRING,
+            MENU_CLOUD_FOLDER,
+            PCWSTR(cloud_folder.as_ptr()),
+        )
+    };
+    // SAFETY: the menu is ours.
+    let _ = unsafe { AppendMenuW(*menu, MF_SEPARATOR, 0, PCWSTR::null()) };
     // SAFETY: the menu is ours; the string outlives the call.
     let _ = unsafe { AppendMenuW(*menu, MF_STRING, MENU_QUIT, PCWSTR(quit.as_ptr())) };
     let mut at = POINT::default();
@@ -288,6 +315,8 @@ fn show_menu(hwnd: HWND) {
     match chosen {
         MENU_OPEN => send(TrayCommand::Open),
         MENU_TAKEOVER => send(TrayCommand::ToggleTakeover),
+        MENU_CLOUD_SYNC => send(TrayCommand::CloudSyncNow),
+        MENU_CLOUD_FOLDER => send(TrayCommand::CloudOpenFolder),
         MENU_QUIT => send(TrayCommand::Quit),
         MENU_UPDATE => send(TrayCommand::Update),
         _ => {}

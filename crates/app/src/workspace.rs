@@ -33,6 +33,7 @@ use crate::splitter::{DragEnd, Splitter};
 use crate::theme::{self, UiFont as _};
 
 mod backup;
+mod cloud_page;
 mod dialogs;
 mod home_page;
 pub(crate) mod menuprefs;
@@ -141,6 +142,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     uninstall_page::bind_keys(cx);
     welcome::bind_keys(cx);
     crate::net_dialog::bind_keys(cx);
+    crate::cloud_dialog::bind_keys(cx);
     crate::archive_password::bind_keys(cx);
     crate::recycle_bin::bind_keys(cx);
     crate::home::bind_keys(cx);
@@ -3185,6 +3187,8 @@ impl Render for Workspace {
                         None => {
                             if let Some(page) = self.render_whats_new_page(window, cx) {
                                 page
+                            } else if self.cloud_open() {
+                                self.render_cloud_page(window, cx)
                             } else {
                                 self.hand_start_clock(start_clock, cx);
                                 self.render_panes(window, cx)
@@ -3370,6 +3374,7 @@ impl Render for Workspace {
             .children(welcome::welcome_card(window, cx))
             .children(update_page::update_notice(cx))
             .children(self.dialogs.net())
+            .children(self.dialogs.cloud())
             .children(self.dialogs.archive_password())
             .children(self.saved.panel())
             .children(self.palette.open.as_ref().map(|(palette, _)| {

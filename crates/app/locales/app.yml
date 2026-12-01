@@ -11460,3 +11460,397 @@ elevate.continue:
   es: "Continuar como administrador"
   pt-BR: "Continuar como administrador"
   ja: "管理者として続行"
+
+# ─── Skylark Cloud (integrated DriveCraft)
+sidebar.cloud:
+  en: Cloud
+  zh-TW: 雲端
+  zh-CN: 云端
+  de: Cloud
+  es: Nube
+  pt-BR: Nuvem
+  ja: クラウド
+cloud.title:
+  en: Cloud
+  zh-TW: 雲端
+  zh-CN: 云端
+  de: Cloud
+  es: Nube
+  pt-BR: Nuvem
+  ja: クラウド
+cloud.overview:
+  en: Overview
+  zh-TW: 總覽
+  zh-CN: 概览
+  de: Übersicht
+  es: Resumen
+  pt-BR: Visão geral
+  ja: 概要
+cloud.activity:
+  en: Activity
+  zh-TW: 活動
+  zh-CN: 活动
+  de: Aktivität
+  es: Actividad
+  pt-BR: Atividade
+  ja: アクティビティ
+cloud.folders:
+  en: Folders
+  zh-TW: 資料夾
+  zh-CN: 文件夹
+  de: Ordner
+  es: Carpetas
+  pt-BR: Pastas
+  ja: フォルダー
+cloud.account:
+  en: Account
+  zh-TW: 帳戶
+  zh-CN: 账户
+  de: Konto
+  es: Cuenta
+  pt-BR: Conta
+  ja: アカウント
+cloud.add_account:
+  en: Add cloud account
+  zh-TW: 新增雲端帳戶
+  zh-CN: 添加云端账户
+  de: Cloud-Konto hinzufügen
+  es: Añadir cuenta en la nube
+  pt-BR: Adicionar conta na nuvem
+  ja: クラウドアカウントを追加
+cloud.select_provider:
+  en: Choose a cloud provider to sign in.
+  zh-TW: 選擇要登入的雲端服務。
+  zh-CN: 选择要登录的云端服务。
+  de: Wählen Sie einen Cloud-Anbieter zum Anmelden.
+  es: Elige un proveedor de nube para iniciar sesión.
+  pt-BR: Escolha um provedor de nuvem para entrar.
+  ja: サインインするクラウドプロバイダーを選択してください。
+cloud.sync_now:
+  en: Sync now
+  zh-TW: 立即同步
+  zh-CN: 立即同步
+  de: Jetzt synchronisieren
+  es: Sincronizar ahora
+  pt-BR: Sincronizar agora
+  ja: 今すぐ同期
+cloud.browse_online:
+  en: Browse online
+  zh-TW: 線上瀏覽
+  zh-CN: 在线浏览
+  de: Online durchsuchen
+  es: Explorar en línea
+  pt-BR: Navegar online
+  ja: オンラインで参照
+cloud.open_local:
+  en: Open local folder
+  zh-TW: 開啟本機資料夾
+  zh-CN: 打开本地文件夹
+  de: Lokalen Ordner öffnen
+  es: Abrir carpeta local
+  pt-BR: Abrir pasta local
+  ja: ローカルフォルダーを開く
+cloud.open_in_browser:
+  en: Open in browser
+  zh-TW: 在瀏覽器中開啟
+  zh-CN: 在浏览器中打开
+  de: Im Browser öffnen
+  es: Abrir en el navegador
+  pt-BR: Abrir no navegador
+  ja: ブラウザーで開く
+cloud.manage_account:
+  en: Manage folders & account
+  zh-TW: 管理資料夾與帳戶
+  zh-CN: 管理文件夹和账户
+  de: Ordner & Konto verwalten
+  es: Administrar carpetas y cuenta
+  pt-BR: Gerenciar pastas e conta
+  ja: フォルダーとアカウントを管理
+cloud.status_starting:
+  en: Starting…
+  zh-TW: 正在啟動…
+  zh-CN: 正在启动…
+  de: Wird gestartet…
+  es: Iniciando…
+  pt-BR: Iniciando…
+  ja: 起動中…
+cloud.status_syncing:
+  en: Syncing…
+  zh-TW: 同步中…
+  zh-CN: 同步中…
+  de: Synchronisiere…
+  es: Sincronizando…
+  pt-BR: Sincronizando…
+  ja: 同期中…
+cloud.status_up_to_date:
+  en: Up to date
+  zh-TW: 已是最新
+  zh-CN: 已是最新
+  de: Aktuell
+  es: Actualizado
+  pt-BR: Atualizado
+  ja: 最新
+cloud.status_error:
+  en: Sync problem
+  zh-TW: 同步發生問題
+  zh-CN: 同步出现问题
+  de: Synchronisierungsproblem
+  es: Problema de sincronización
+  pt-BR: Problema de sincronização
+  ja: 同期エラー
+cloud.status_choose_folders:
+  en: Choose folders
+  zh-TW: 選擇資料夾
+  zh-CN: 选择文件夹
+  de: Ordner wählen
+  es: Elegir carpetas
+  pt-BR: Escolher pastas
+  ja: フォルダーを選択
+cloud.status_sign_in:
+  en: Sign in again
+  zh-TW: 重新登入
+  zh-CN: 重新登录
+  de: Erneut anmelden
+  es: Iniciar sesión de nuevo
+  pt-BR: Entrar novamente
+  ja: 再サインイン
+cloud.start_sync:
+  en: Start sync
+  zh-TW: 開始同步
+  zh-CN: 开始同步
+  de: Synchronisierung starten
+  es: Iniciar sincronización
+  pt-BR: Iniciar sincronização
+  ja: 同期を開始
+cloud.full_resync:
+  en: Full resync
+  zh-TW: 完整重新同步
+  zh-CN: 完整重新同步
+  de: Vollständige Neusynchronisierung
+  es: Resincronización completa
+  pt-BR: Ressincronização completa
+  ja: 完全再同期
+cloud.sign_out:
+  en: Sign out
+  zh-TW: 登出
+  zh-CN: 退出登录
+  de: Abmelden
+  es: Cerrar sesión
+  pt-BR: Sair
+  ja: サインアウト
+cloud.sign_out_title:
+  en: Sign out of %{name}?
+  zh-TW: 要登出 %{name} 嗎？
+  zh-CN: 要退出登录 %{name} 吗？
+  de: Von %{name} abmelden?
+  es: ¿Cerrar sesión de %{name}?
+  pt-BR: Sair de %{name}?
+  ja: "%{name} からサインアウトしますか？"
+cloud.sign_out_keep:
+  en: Keep the folder on this PC
+  zh-TW: 在此電腦上保留資料夾
+  zh-CN: 在此电脑上保留文件夹
+  de: Ordner auf diesem PC behalten
+  es: Mantener la carpeta en este PC
+  pt-BR: Manter a pasta neste PC
+  ja: この PC にフォルダーを残す
+cloud.sign_out_trash:
+  en: Move the folder to the Recycle Bin
+  zh-TW: 將資料夾移至資源回收筒
+  zh-CN: 将文件夹移至回收站
+  de: Ordner in den Papierkorb verschieben
+  es: Mover la carpeta a la Papelera
+  pt-BR: Mover a pasta para a Lixeira
+  ja: フォルダーをごみ箱に移動する
+cloud.open_log:
+  en: Open rclone log
+  zh-TW: 開啟 rclone 記錄
+  zh-CN: 打开 rclone 日志
+  de: rclone-Protokoll öffnen
+  es: Abrir registro de rclone
+  pt-BR: Abrir log do rclone
+  ja: rclone ログを開く
+cloud.open_page_again:
+  en: Open page again
+  zh-TW: 重新開啟頁面
+  zh-CN: 重新打开页面
+  de: Seite erneut öffnen
+  es: Abrir página de nuevo
+  pt-BR: Abrir página novamente
+  ja: ページを再度開く
+cloud.sign_in_browser:
+  en: Finish signing in in your browser…
+  zh-TW: 請在瀏覽器中完成登入…
+  zh-CN: 请在浏览器中完成登录…
+  de: Anmeldung im Browser abschließen…
+  es: Completa el inicio de sesión en tu navegador…
+  pt-BR: Conclua o login no seu navegador…
+  ja: ブラウザーでサインインを完了してください…
+cloud.sign_in_working:
+  en: Signing in…
+  zh-TW: 登入中…
+  zh-CN: 登录中…
+  de: Anmeldung läuft…
+  es: Iniciando sesión…
+  pt-BR: Entrando…
+  ja: サインイン中…
+cloud.sign_in_password:
+  en: Password
+  zh-TW: 密碼
+  zh-CN: 密码
+  de: Passwort
+  es: Contraseña
+  pt-BR: Senha
+  ja: パスワード
+cloud.sign_in_continue:
+  en: Continue
+  zh-TW: 繼續
+  zh-CN: 继续
+  de: Weiter
+  es: Continuar
+  pt-BR: Continuar
+  ja: 続行
+cloud.sign_in_submit:
+  en: Sign in
+  zh-TW: 登入
+  zh-CN: 登录
+  de: Anmelden
+  es: Iniciar sesión
+  pt-BR: Entrar
+  ja: サインイン
+cloud.keep_synced:
+  en: Synced
+  zh-TW: 已同步
+  zh-CN: 已同步
+  de: Synchronisiert
+  es: Sincronizado
+  pt-BR: Sincronizado
+  ja: 同期済み
+cloud.keep_included:
+  en: Included
+  zh-TW: 已包含
+  zh-CN: 已包含
+  de: Enthalten
+  es: Incluido
+  pt-BR: Incluído
+  ja: 含む
+cloud.keep_pending_add:
+  en: Downloads on next sync
+  zh-TW: 下次同步時下載
+  zh-CN: 下次同步时下载
+  de: Wird beim nächsten Sync geladen
+  es: Se descarga en la próxima sincronización
+  pt-BR: Baixa na próxima sincronização
+  ja: 次回同期時にダウンロード
+cloud.keep_pending_remove:
+  en: Removed on next sync
+  zh-TW: 下次同步時移除
+  zh-CN: 下次同步时移除
+  de: Wird beim nächsten Sync entfernt
+  es: Se quita en la próxima sincronización
+  pt-BR: Removido na próxima sincronização
+  ja: 次回同期時に削除
+cloud.keep_online_only:
+  en: Online-only
+  zh-TW: 僅限線上
+  zh-CN: 仅限在线
+  de: Nur online
+  es: Solo en línea
+  pt-BR: Somente online
+  ja: オンラインのみ
+cloud.settings_title:
+  en: Cloud
+  zh-TW: 雲端
+  zh-CN: 云端
+  de: Cloud
+  es: Nube
+  pt-BR: Nuvem
+  ja: クラウド
+cloud.settings_interval:
+  en: Sync interval
+  zh-TW: 同步間隔
+  zh-CN: 同步间隔
+  de: Synchronisierungsintervall
+  es: Intervalo de sincronización
+  pt-BR: Intervalo de sincronização
+  ja: 同期間隔
+cloud.settings_interval_desc:
+  en: How often Skylark checks each cloud account for changes (minutes).
+  zh-TW: Skylark 檢查各雲端帳戶變更的頻率（分鐘）。
+  zh-CN: Skylark 检查各云端账户更改的频率（分钟）。
+  de: Wie oft Skylark jedes Cloud-Konto auf Änderungen prüft (Minuten).
+  es: Con qué frecuencia Skylark comprueba cambios en cada cuenta (minutos).
+  pt-BR: Com que frequência o Skylark verifica alterações em cada conta (minutos).
+  ja: 各クラウドアカウントの変更を確認する間隔（分）。
+cloud.settings_blocked:
+  en: Download blocked files
+  zh-TW: 下載遭封鎖的檔案
+  zh-CN: 下载被阻止的文件
+  de: Blockierte Dateien herunterladen
+  es: Descargar archivos bloqueados
+  pt-BR: Baixar arquivos bloqueados
+  ja: ブロックされたファイルをダウンロード
+cloud.settings_blocked_desc:
+  en: Download files flagged by cloud providers as potentially infected. Scan before opening.
+  zh-TW: 下載被雲端服務標記為可能中毒的檔案。開啟前請先掃描。
+  zh-CN: 下载被云端服务标记为可能含病毒的文件。打开前请先扫描。
+  de: Dateien herunterladen, die vom Anbieter als infiziert markiert wurden. Vor dem Öffnen prüfen.
+  es: Descargar archivos marcados como infectados por el proveedor. Analízalos antes de abrirlos.
+  pt-BR: Baixar arquivos marcados como infectados pelo provedor. Verifique antes de abrir.
+  ja: クラウド側で感染の疑いがあるとマークされたファイルをダウンロードします。開く前にスキャンしてください。
+cloud.settings_updates:
+  en: Check for cloud engine updates
+  zh-TW: 檢查雲端引擎更新
+  zh-CN: 检查云端引擎更新
+  de: Nach Cloud-Engine-Updates suchen
+  es: Comprobar actualizaciones del motor en la nube
+  pt-BR: Verificar atualizações do motor na nuvem
+  ja: クラウドエンジンの更新を確認
+cloud.settings_updates_desc:
+  en: Periodically check for updates for the cloud sync backend.
+  zh-TW: 定期檢查雲端同步後端是否有更新。
+  zh-CN: 定期检查云端同步后端是否有更新。
+  de: Regelmäßig nach Updates für das Cloud-Sync-Backend suchen.
+  es: Comprobar periódicamente actualizaciones del motor de sincronización.
+  pt-BR: Verificar periodicamente atualizações do motor de sincronização.
+  ja: クラウド同期バックエンドの更新を定期的に確認します。
+cloud.new_folder_sync:
+  en: Sync
+  zh-TW: 同步
+  zh-CN: 同步
+  de: Synchronisieren
+  es: Sincronizar
+  pt-BR: Sincronizar
+  ja: 同期
+cloud.new_folder_skip:
+  en: Do not sync
+  zh-TW: 不要同步
+  zh-CN: 不同步
+  de: Nicht synchronisieren
+  es: No sincronizar
+  pt-BR: Não sincronizar
+  ja: 同期しない
+cloud.nothing_yet:
+  en: Nothing yet.
+  zh-TW: 尚無活動。
+  zh-CN: 暂无活动。
+  de: Noch nichts.
+  es: Nada todavía.
+  pt-BR: Nada ainda.
+  ja: まだありません。
+tray.cloud_sync_now:
+  en: Sync cloud now
+  zh-TW: 立即同步雲端
+  zh-CN: 立即同步云端
+  de: Cloud jetzt synchronisieren
+  es: Sincronizar nube ahora
+  pt-BR: Sincronizar nuvem agora
+  ja: 今すぐクラウドを同期
+tray.cloud_open_folder:
+  en: Open Cloud folder
+  zh-TW: 開啟雲端資料夾
+  zh-CN: 打开云端文件夹
+  de: Cloud-Ordner öffnen
+  es: Abrir carpeta de la nube
+  pt-BR: Abrir pasta da nuvem
+  ja: クラウドフォルダーを開く

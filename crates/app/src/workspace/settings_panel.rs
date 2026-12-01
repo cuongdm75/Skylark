@@ -317,6 +317,8 @@ const CONTEXT_MENU: usize = 5;
 const SHORTCUTS: usize = 6;
 /// Index of the About category; the "Import Arke settings" context menu opens it directly.
 pub(super) const ABOUT: usize = 7;
+/// Integrated Skylark Cloud sync settings.
+const CLOUD: usize = 8;
 
 /// Changes a setting: applies now, saves in the background shortly after.
 pub(super) fn set(cx: &mut App, f: impl FnOnce(&mut Settings)) {
@@ -2044,6 +2046,8 @@ impl Workspace {
         let menu = super::menuprefs::menu_section(s, &page.app_input, window, cx);
         search::page(SHORTCUTS);
         let shortcuts = super::shortcuts::section(&s.shortcuts, &page.shortcuts, window, cx);
+        search::page(CLOUD);
+        let cloud = Self::cloud_settings_section(cx);
         vec![
             (t!("settings.appearance"), Icon::Theme, appearance),
             (t!("settings.files"), Icon::FileExt, files),
@@ -2053,7 +2057,110 @@ impl Workspace {
             (t!("settings.context_menu"), Icon::Menu, menu),
             (t!("settings.shortcuts"), Icon::Bolt, shortcuts),
             (t!("settings.about"), Icon::Info, about),
+            (t!("cloud.settings_title"), Icon::Cloud, cloud),
         ]
+    }
+
+    fn cloud_settings_section(cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(store_entity) = crate::cloud_store::CloudStore::global(cx) else {
+            return Vec::new();
+        };
+        let store = store_entity.read(cx);
+        let (interval, download_blocked, check_updates) = store.settings.as_ref().map_or(
+            (10_u64, false, true),
+            |st| {
+                (
+                    st.sync_interval_minutes,
+                    st.download_blocked_files,
+                    st.check_updates,
+                )
+            },
+        );
+        let blocked_count = store.blocked_files_count();
+        let blocked_desc = if blocked_count > 0 {
+            format!("{} ({blocked_count})", t!("cloud.settings_blocked_desc"))
+        } else {
+            t!("cloud.settings_blocked_desc").into_owned()
+        };
+
+        let intervals: &[(u64, &str)] = &[
+            (1, "1m"),
+            (5, "5m"),
+            (10, "10m"),
+            (15, "15m"),
+            (30, "30m"),
+            (60, "60m"),
+        ];
+        let mut interval_bar = div().flex().items_center().gap(theme::s_4());
+        for &(mins, label) in intervals {
+            let active = mins == interval;
+            interval_bar = interval_bar.child(
+                arke_ui::components::Button::new(
+                    SharedString::from(format!("cloud-interval-{mins}")),
+                    label,
+                )
+                .variant(if active {
+                    arke_ui::components::ButtonVariant::Primary
+                } else {
+                    arke_ui::components::ButtonVariant::Standard
+                })
+                .on_click(move |_, _, cx| {
+                    if let Some(s) = crate::cloud_store::CloudStore::global(cx) {
+                        s.read(cx).update_prefs(|p| p.sync_interval_minutes = mins);
+                    }
+                }),
+            );
+        }
+
+        let rows = vec![
+            card(
+                Icon::Refresh,
+                t!("cloud.settings_interval"),
+                Some(t!("cloud.settings_interval_desc")),
+                interval_bar.into_any_element(),
+            ),
+            card(
+                Icon::CloudError,
+                t!("cloud.settings_blocked"),
+                Some(Cow::Owned(blocked_desc)),
+                arke_ui::components::Switch::new("cloud-download-blocked", download_blocked)
+                    .key_stop()
+                    .on_toggle(|on, _, cx| {
+                        if let Some(s) = crate::cloud_store::CloudStore::global(cx) {
+                            s.read(cx).update_prefs(|p| p.download_blocked_files = on);
+                        }
+                    })
+                    .into_any_element(),
+            ),
+            card(
+                Icon::Update,
+                t!("cloud.settings_updates"),
+                Some(t!("cloud.settings_updates_desc")),
+                arke_ui::components::Switch::new("cloud-check-updates", check_updates)
+                    .key_stop()
+                    .on_toggle(|on, _, cx| {
+                        if let Some(s) = crate::cloud_store::CloudStore::global(cx) {
+                            s.read(cx).update_prefs(|p| p.check_updates = on);
+                        }
+                    })
+                    .into_any_element(),
+            ),
+            card(
+                Icon::External,
+                t!("cloud.open_log"),
+                None,
+                arke_ui::components::Button::new(
+                    "cloud-settings-open-log",
+                    t!("cloud.open_log").into_owned(),
+                )
+                .on_click(|_, _, _| {
+                    let log = drivecraft_core::Settings::log_file();
+                    let _ = std::process::Command::new("explorer").arg(log).spawn();
+                })
+                .into_any_element(),
+            ),
+        ];
+        vec![group(None, rows)]
     }
 
     /// "Open folder": selects the settings file in Windows Explorer, on a background thread.

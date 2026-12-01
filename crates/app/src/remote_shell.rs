@@ -602,12 +602,23 @@ pub(crate) fn start(
             Some(http) => http,
             None => Arc::new(NoHttp),
         };
+    let cloud: Arc<dyn arke_remote::rclone::CloudBackend> =
+        match crate::cloud_store::CloudStore::global(cx)
+            .and_then(|s| s.read(cx).rclone_endpoint())
+        {
+            Some(endpoint) => Arc::new(arke_remote::rclone::RcloneClient::new(
+                endpoint,
+                Arc::clone(&transport),
+            )),
+            None => Arc::new(arke_remote::rclone::NoCloud),
+        };
     let remotes = Remotes::new(arke_remote::RemotesConfig {
         known_hosts,
         cache_dir: crate::paths::remote_cache_dir(),
         secrets: Arc::new(crate::platform::sys::SystemSecrets),
         transport,
         portable: Arc::new(crate::platform::sys::SystemPortable::new()),
+        cloud,
     });
     for place in &store.read(cx).settings.remote_places {
         if let Some(url) = remote(&place.url) {
@@ -675,6 +686,7 @@ pub(crate) fn test_remotes() -> Arc<Remotes> {
         secrets: Arc::new(arke_remote::creds::NoSecrets),
         transport: Arc::new(NoHttp),
         portable: Arc::new(arke_remote::mtp::NoDevices),
+        cloud: Arc::new(arke_remote::rclone::NoCloud),
     })
 }
 
@@ -690,6 +702,7 @@ pub(crate) fn test_remotes_with(
         secrets: Arc::new(arke_remote::creds::NoSecrets),
         transport: Arc::new(NoHttp),
         portable,
+        cloud: Arc::new(arke_remote::rclone::NoCloud),
     })
 }
 

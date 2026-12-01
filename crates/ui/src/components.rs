@@ -18,6 +18,7 @@ pub mod checkbox;
 pub mod dialog_buttons;
 pub mod icon_button;
 pub mod menu_row;
+pub mod progress_bar;
 pub mod switch;
 pub mod toggle;
 
@@ -27,6 +28,7 @@ pub use checkbox::{CheckState, Checkbox};
 pub use dialog_buttons::DialogButtons;
 pub use icon_button::{IconButton, IconButtonSize};
 pub use menu_row::MenuRow;
+pub use progress_bar::ProgressBar;
 pub use switch::Switch;
 pub use toggle::Toggle;
 

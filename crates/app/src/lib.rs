@@ -59,7 +59,9 @@ mod bench_list;
 mod brand;
 mod build_info;
 mod caption;
+mod cloud_dialog;
 mod cloud_places;
+mod cloud_store;
 mod commands;
 mod crashlog;
 mod explorer;
@@ -218,7 +220,7 @@ fn parse_args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Args {
             Some("--bench-out") => args.bench_out = it.next().map(PathBuf::from),
             Some("--no-resident") => args.resident = false,
             Some("--quit") => args.quit = true,
-            Some("--background") => args.background = true,
+            Some("--background" | "--autostart") => args.background = true,
             // Win+E's registration (platform/windows/folder_handler.rs). It used to open Home; now
             // Win+E starts like Arke itself, last tabs included (#73). The name stays: it is in the
             // registry.
@@ -581,6 +583,10 @@ fn app_main(mut args: Args) {
             },
             cx,
         );
+        // Single Skylark Cloud engine (shared rclone rcd daemon); skipped during headless benches.
+        if bench.is_none() {
+            let _ = cloud_store::CloudStore::init(cx);
+        }
         // Keys, with the shortcuts changed in Settings
         commands::init(&store, cx);
         // Per-folder views, next to the settings file; benchmarks keep them in memory only
@@ -622,6 +628,14 @@ fn app_main(mut args: Args) {
         follow_language_setting(&store, cx);
         follow_update_route(&store, cx);
         let remotes = remote_shell::start(&store, cx);
+        if let Some(cloud) = cloud_store::CloudStore::global(cx) {
+            let remotes_inv = Arc::clone(&remotes);
+            cloud.update(cx, |s, _| {
+                s.set_cache_invalidator(Arc::new(move |account, path| {
+                    remotes_inv.invalidate_cloud_cache(account, path);
+                }));
+            });
+        }
         let services = Services {
             fs: Arc::new(arke_remote::RoutingFs::new(
                 Arc::new(RealFs),
@@ -2144,7 +2158,31 @@ fn install_tray(cx: &mut App, services: &Services, store: &gpui::Entity<settings
                         );
                     });
                 }
+                platform::tray::TrayCommand::CloudSyncNow => {
+                    if let Some(cloud) = cloud_store::CloudStore::global(cx) {
+                        cloud.read(cx).send(drivecraft_core::Command::SyncNow);
+                    }
+                }
+                platform::tray::TrayCommand::CloudOpenFolder => {
+                    let dir = cloud_store::CloudStore::global(cx)
+                        .and_then(|c| c.read(cx).drive_folder());
+                    if let Some(dir) = dir {
+                        let _ = std::fs::create_dir_all(&dir);
+                        if let Some(window) = last_window(cx) {
+                            let _ = window.update(cx, |ws, window, cx| {
+                                bring_to_front(window, None);
+                                ws.open_tab(dir, 0, true, window, cx);
+                            });
+                            cx.activate(true);
+                        } else if open_explorer(cx, &services, Some(dir), None, Instant::now()) {
+                            cx.activate(true);
+                        }
+                    }
+                }
                 platform::tray::TrayCommand::Quit => {
+                    if let Some(cloud) = cloud_store::CloudStore::global(cx) {
+                        cloud.update(cx, |c, _| c.shutdown());
+                    }
                     platform::tray::remove();
                     update_quiet::quit(update_quiet::QuitReason::User, cx);
                 }

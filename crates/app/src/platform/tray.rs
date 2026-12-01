@@ -22,6 +22,8 @@ fn labels(update: Option<&str>) -> super::windows::tray::Labels {
     super::windows::tray::Labels {
         open: t!("tray.open").into_owned(),
         takeover: t!("tray.takeover").into_owned(),
+        cloud_sync: t!("tray.cloud_sync_now").into_owned(),
+        cloud_folder: t!("tray.cloud_open_folder").into_owned(),
         quit: t!("tray.quit").into_owned(),
         update: update.map(|version| t!("tray.update", version = version).into_owned()),
     }

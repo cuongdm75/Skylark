@@ -57,6 +57,8 @@ pub(crate) enum SidebarSection {
     Home,
     Favorites,
     ThisPc,
+    /// Integrated Skylark Cloud accounts section.
+    Cloud,
     Network,
     /// Added in 0.11; 0.10 skips the name (`known_sections`) and shows the Shelf.
     Shelf,

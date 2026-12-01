@@ -31,7 +31,34 @@ impl Explorer {
         if self.failed.is_some() || blank_disc {
             return None;
         }
-        let info = self.info_parts(cx).join(" · ");
+        let mut info = self.info_parts(cx).join(" · ");
+        if let Some(dir) = self.display_path()
+            && let Some(store) = crate::cloud_store::CloudStore::global(cx)
+        {
+            let s = store.read(cx);
+            if let Some((account_id, rel)) = s.resolve_cloud_or_local(dir) {
+                let badge = match s.account_status(&account_id) {
+                    crate::cloud_store::CloudStatus::Syncing { fraction, .. } => match fraction {
+                        Some(f) => format!("{} {:.0}%", t!("cloud.status_syncing"), f * 100.0),
+                        None => t!("cloud.status_syncing").into_owned(),
+                    },
+                    crate::cloud_store::CloudStatus::Error(_) => {
+                        t!("cloud.status_error").into_owned()
+                    }
+                    crate::cloud_store::CloudStatus::SignIn => {
+                        t!("cloud.status_sign_in").into_owned()
+                    }
+                    _ => match s.keep_state(&account_id, &rel) {
+                        Some(k) if k.is_on() => t!("cloud.keep_synced").into_owned(),
+                        _ => t!("cloud.keep_online_only").into_owned(),
+                    },
+                };
+                if !info.is_empty() {
+                    info.push_str(" · ");
+                }
+                info.push_str(&badge);
+            }
+        }
         let selection = self.chip_selection_text();
         (!info.is_empty() || selection.is_some()).then_some((info, selection))
     }
