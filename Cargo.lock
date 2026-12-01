@@ -302,6 +302,7 @@ dependencies = [
  "arke-platform",
  "arke-remote",
  "arke-ui",
+ "drivecraft-core",
  "embed-resource",
  "env_logger",
  "flume",
@@ -418,6 +419,7 @@ version = "0.11.0"
 dependencies = [
  "arke-core",
  "base64 0.22.1",
+ "drivecraft-core",
  "flume",
  "jiff 0.2.39",
  "log",
@@ -427,6 +429,7 @@ dependencies = [
  "russh",
  "russh-sftp",
  "rust-i18n",
+ "serde_json",
  "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
@@ -1944,13 +1947,16 @@ dependencies = [
  "dirs 7.0.0",
  "getrandom 0.4.3",
  "md-5 0.11.0",
+ "parking_lot",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "toml 1.2.1+spec-1.1.0",
  "trash",
  "unicode-normalization",
  "ureq",
  "windows-registry 0.100.0",
+ "zip",
 ]
 
 [[package]]
