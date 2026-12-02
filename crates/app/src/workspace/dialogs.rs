@@ -226,12 +226,17 @@ impl Workspace {
     fn on_cloud_dialog(
         &mut self,
         _: &Entity<CloudDialog>,
-        _: &CloudDialogEvent,
+        event: &CloudDialogEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.dialogs.cloud = None;
-        self.focus_active(window, cx);
+        match event {
+            CloudDialogEvent::Closed => self.focus_active(window, cx),
+            CloudDialogEvent::AccountAdded(account_id) => {
+                self.open_cloud_account(account_id.clone(), false, window, cx);
+            }
+        }
         cx.notify();
     }
 

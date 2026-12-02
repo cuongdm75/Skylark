@@ -144,6 +144,10 @@ pub(crate) struct CloudStore {
     pub(crate) activity: VecDeque<CloudEntry>,
     /// Preferred sidebar view mode per account: `true` = local folder, `false` = online `cloud://`.
     pub(crate) prefer_local: HashSet<String>,
+    /// Most recent sign-in or engine error (shown in `CloudDialog` until cleared).
+    pub(crate) last_sign_in_error: Option<String>,
+    /// Account id most recently added by a completed sign-in.
+    pub(crate) last_added_account: Option<String>,
 }
 
 impl CloudStore {
@@ -194,6 +198,8 @@ impl CloudStore {
                 syncing: None,
                 activity: VecDeque::new(),
                 prefer_local: HashSet::new(),
+                last_sign_in_error: None,
+                last_added_account: None,
             };
             // Drain any initial events emitted before the async task started.
             store.drain_events(cx);
@@ -439,6 +445,16 @@ impl CloudStore {
         cx.notify();
     }
 
+    /// Clears the last sign-in error displayed in `CloudDialog`.
+    pub(crate) fn clear_sign_in_error(&mut self) {
+        self.last_sign_in_error = None;
+    }
+
+    /// Consumes the most recently added account id (used by `CloudDialog` to open its Folders tab).
+    pub(crate) fn take_last_added_account(&mut self) -> Option<String> {
+        self.last_added_account.take()
+    }
+
     /// Drains all pending events from `drivecraft-core` and notifies GPUI once.
     fn drain_events(&mut self, cx: &mut Context<Self>) {
         let mut events = Vec::new();
@@ -468,6 +484,14 @@ impl CloudStore {
                 self.fatal = Some(err);
             }
             Event::Settings(s) => {
+                let had_settings = self.settings.is_some();
+                let old_ids: HashSet<String> =
+                    self.accounts().iter().map(|a| a.id.clone()).collect();
+                if had_settings
+                    && let Some(added) = s.accounts.iter().find(|a| !old_ids.contains(&a.id))
+                {
+                    self.last_added_account = Some(added.id.clone());
+                }
                 let ids: HashSet<String> = s.accounts.iter().map(|a| a.id.clone()).collect();
                 self.trees.retain(|k, _| ids.contains(k));
                 self.storage.retain(|k, _| ids.contains(k));
@@ -478,6 +502,9 @@ impl CloudStore {
                 self.settings = Some(s);
             }
             Event::SignIn(step) => {
+                if !step.is_idle() {
+                    self.last_sign_in_error = None;
+                }
                 if let SignInStep::Browser { url: Some(url), .. } = &step {
                     open_web_url(url);
                 }
@@ -561,6 +588,7 @@ impl CloudStore {
                 self.update = Some(update);
             }
             Event::Error { account, text } => {
+                self.last_sign_in_error = Some(text.clone());
                 self.push_entry(CloudEntryKind::Error, account, text, None);
             }
         }

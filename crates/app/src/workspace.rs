@@ -493,6 +493,7 @@ pub(crate) struct Workspace {
     sidebar_focus: gpui::FocusHandle,
     /// Repaint when the shelf changes (any window may change it).
     _shelf: Subscription,
+    _cloud: Option<Subscription>,
     last_viewport_width: gpui::Pixels,
     /// What the window's title was last set to: it follows the active tab, so it's kept per
     /// window, not per pane.
@@ -734,6 +735,8 @@ impl Workspace {
         let saved_workspaces = cx.observe(&saved_workspaces, |_, _, cx| cx.notify());
         let shelf_store = crate::shelf::ShelfStore::global(cx);
         let shelf = cx.observe(&shelf_store, |_, _, cx| cx.notify());
+        let cloud = crate::cloud_store::CloudStore::global(cx)
+            .map(|cloud_store| cx.observe(&cloud_store, |_, _, cx| cx.notify()));
         // Remember window position and size once moving or resizing settles.
         let bounds = cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
             this.remember_bounds(window, cx);
@@ -770,6 +773,7 @@ impl Workspace {
             sidebar_ui: rail::SidebarUi::default(),
             sidebar_focus: cx.focus_handle(),
             _shelf: shelf,
+            _cloud: cloud,
             last_viewport_width: crate::theme::scaled_px(1200.),
             window_title: String::new(),
             shared_preview: None,

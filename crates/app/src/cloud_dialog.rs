@@ -47,8 +47,10 @@ pub(crate) enum CloudDialogKind {
 /// Events emitted by [`CloudDialog`] back to `Workspace`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CloudDialogEvent {
-    /// Dialog was dismissed or completed.
+    /// Dialog was dismissed or re-auth completed.
     Closed,
+    /// A new account was added; open its Folders tab so the user can pick folders.
+    AccountAdded(String),
 }
 
 /// Internal form state when a provider requires a pre-auth field (Nextcloud URL, kDrive ID)
@@ -75,6 +77,8 @@ pub(crate) struct CloudDialog {
     answer_input: Entity<TextInput>,
     /// Sign-out choice: `true` moves the local folder to the Recycle Bin after a final sync.
     trash_folder: bool,
+    /// True once a sign-in flow has entered a non-idle state while this dialog is open.
+    sign_in_started: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -116,15 +120,33 @@ impl CloudDialog {
         .collect();
 
         if let Some(store) = CloudStore::global(cx) {
+            store.update(cx, |s, _| {
+                s.clear_sign_in_error();
+                let _ = s.take_last_added_account();
+            });
             subscriptions.push(cx.observe(&store, |this, store, cx| {
-                if matches!(this.kind, CloudDialogKind::AddAccount | CloudDialogKind::SignInAgain { .. })
-                    && store.read(cx).sign_in.is_idle()
-                    && this.sub_step == AuthSubStep::PickProvider
-                {
-                    cx.notify();
-                } else {
-                    cx.notify();
+                if matches!(
+                    this.kind,
+                    CloudDialogKind::AddAccount | CloudDialogKind::SignInAgain { .. }
+                ) {
+                    let idle = store.read(cx).sign_in.is_idle();
+                    if !idle {
+                        this.sign_in_started = true;
+                    } else if this.sign_in_started {
+                        this.sign_in_started = false;
+                        let added = store.update(cx, |s, _| s.take_last_added_account());
+                        let had_error = store.read(cx).last_sign_in_error.is_some();
+                        if let Some(account_id) = added {
+                            cx.emit(CloudDialogEvent::AccountAdded(account_id));
+                            return;
+                        }
+                        if !had_error {
+                            cx.emit(CloudDialogEvent::Closed);
+                            return;
+                        }
+                    }
                 }
+                cx.notify();
             }));
         }
 
@@ -165,6 +187,7 @@ impl CloudDialog {
             code_input,
             answer_input,
             trash_folder: false,
+            sign_in_started: false,
             _subscriptions: subscriptions,
         }
     }
@@ -313,6 +336,8 @@ impl CloudDialog {
     fn render_provider_picker(&self, cx: &mut Context<Self>) -> gpui::Div {
         let mut providers: Vec<_> = available_providers().collect();
         providers.sort_by_key(|p| p.label.to_lowercase());
+        let last_error = CloudStore::global(cx)
+            .and_then(|s| s.read(cx).last_sign_in_error.clone());
 
         let mut grid = div().flex().flex_wrap().gap(theme::s_8());
         for p in providers {
@@ -345,6 +370,15 @@ impl CloudDialog {
                     .text_color(theme::text_muted())
                     .child(t!("cloud.select_provider").into_owned()),
             )
+            .children(last_error.map(|err| {
+                div()
+                    .p(theme::s_8())
+                    .rounded(theme::r_8())
+                    .bg(theme::danger_surface())
+                    .text_size(theme::fs_12())
+                    .text_color(theme::danger())
+                    .child(err)
+            }))
             .child(grid)
             .child(
                 div()
