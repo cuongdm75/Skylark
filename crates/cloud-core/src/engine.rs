@@ -724,7 +724,9 @@ impl Engine {
     /// Starts rclone for a sign-in in the browser: `config create` with
     /// `options` for a new account, else `config reconnect`. The sign-in
     /// can take minutes, so it runs on its own thread.
-    fn browser_sign_in(&mut self, run: SignInRun, options: Option<Vec<(String, String)>>) {
+    fn browser_sign_in(&mut self, mut run: SignInRun, options: Option<Vec<(String, String)>>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        run.stop = Some(stop.clone());
         self.emit.send(Event::SignIn(SignInStep::Browser {
             account: run.account(),
             url: None,
@@ -767,6 +769,8 @@ impl Engine {
         let tx = self.self_tx.clone();
         self.signing_in = Some(run);
         thread::spawn(move || {
+            let bridge_stop = Arc::new(AtomicBool::new(false));
+            let bridge = spawn_oauth_ipv6_bridge(bridge_stop.clone());
             let result = rclone_command(&binary)
                 .args(&all)
                 .stdin(Stdio::null())
@@ -774,7 +778,11 @@ impl Engine {
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(|e| e.to_string())
-                .and_then(|child| wait_for_sign_in(child, SIGN_IN_TIMEOUT));
+                .and_then(|child| wait_for_sign_in(child, SIGN_IN_TIMEOUT, &stop));
+            bridge_stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = bridge {
+                let _ = handle.join();
+            }
             let _ = tx.send(Command::BrowserSignInResult(result));
         });
     }
@@ -2471,10 +2479,19 @@ fn is_package_error(error: &str) -> bool {
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Waits for `rclone config create`. Its output goes to the log file, so
-/// the error text points there.
-fn wait_for_sign_in(mut child: std::process::Child, limit: Duration) -> Result<(), String> {
+/// the error text points there. Kills the child immediately if `stop` is set.
+fn wait_for_sign_in(
+    mut child: std::process::Child,
+    limit: Duration,
+    stop: &AtomicBool,
+) -> Result<(), String> {
     let start = Instant::now();
     loop {
+        if stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("You stopped the sign-in.".into());
+        }
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(_)) => {
@@ -2492,10 +2509,77 @@ fn wait_for_sign_in(mut child: std::process::Child, limit: Duration) -> Result<(
                     Settings::log_file().display()
                 ));
             }
-            Ok(None) => thread::sleep(Duration::from_millis(500)),
+            Ok(None) => thread::sleep(Duration::from_millis(200)),
             Err(e) => return Err(e.to_string()),
         }
     }
+}
+
+/// rclone's built-in OAuth server binds IPv4-only `127.0.0.1:53682`, while
+/// browsers on Windows often resolve `http://localhost:53682/` to IPv6 `[::1]`.
+/// This lightweight loopback bridge forwards `[::1]:53682` -> `127.0.0.1:53682`
+/// while `rclone config create` runs, and returns a clean 200 OK page if
+/// `rclone` already closed port 53682 after receiving the code (e.g. during
+/// token exchange or a browser reload).
+fn spawn_oauth_ipv6_bridge(stop: Arc<AtomicBool>) -> Option<thread::JoinHandle<()>> {
+    use std::net::{SocketAddr, TcpListener};
+    let listener = TcpListener::bind("[::1]:53682").ok()?;
+    let _ = listener.set_nonblocking(true);
+    let target: SocketAddr = "127.0.0.1:53682".parse().ok()?;
+    thread::Builder::new()
+        .name("oauth-ipv6-bridge".into())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        thread::spawn(move || forward_or_fallback(stream, target));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .ok()
+}
+
+fn forward_or_fallback(mut client: std::net::TcpStream, target: std::net::SocketAddr) {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpStream};
+
+    if let Ok(mut upstream) = TcpStream::connect_timeout(&target, Duration::from_millis(500)) {
+        let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = upstream.set_read_timeout(Some(Duration::from_secs(30)));
+        if let (Ok(mut c_in), Ok(mut u_out)) = (client.try_clone(), upstream.try_clone()) {
+            let pump = thread::spawn(move || {
+                let _ = std::io::copy(&mut c_in, &mut u_out);
+                let _ = u_out.shutdown(Shutdown::Write);
+            });
+            let _ = std::io::copy(&mut upstream, &mut client);
+            let _ = client.shutdown(Shutdown::Write);
+            let _ = pump.join();
+            return;
+        }
+    }
+
+    // rclone already received the code and closed 127.0.0.1:53682 while
+    // finishing token exchange: return a friendly page instead of refusing.
+    let _ = client.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut drain = [0u8; 1024];
+    let _ = client.read(&mut drain);
+    let body = "<!doctype html><html><body style=\"font-family:system-ui,sans-serif;padding:2rem\">\
+        <h2>Sign-in received</h2>\
+        <p>You can close this tab and return to Skylark.</p>\
+        </body></html>";
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = client.write_all(resp.as_bytes());
+    let _ = client.flush();
 }
 
 /// The rclone options that come from the settings, as environment
@@ -2628,5 +2712,56 @@ mod tests {
             live_transfers(&v, "onedrive:", &mut seen),
             LiveTransfers::default()
         );
+    }
+
+    #[test]
+    fn oauth_bridge_forwards_live_upstream_and_falls_back_when_closed() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        // 1. Live upstream: bytes are proxied transparently.
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let up_thread = thread::spawn(move || {
+            let (mut s, _) = upstream.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"GET /?code=abc HTTP/1.1\r\n\r\n");
+            s.write_all(b"HTTP/1.1 200 OK\r\n\r\nSuccess!").unwrap();
+        });
+
+        let front = TcpListener::bind("127.0.0.1:0").unwrap();
+        let front_addr = front.local_addr().unwrap();
+        let bridge_thread = thread::spawn(move || {
+            let (client, _) = front.accept().unwrap();
+            forward_or_fallback(client, upstream_addr);
+        });
+        let mut client = TcpStream::connect(front_addr).unwrap();
+        client.write_all(b"GET /?code=abc HTTP/1.1\r\n\r\n").unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.contains("Success!"), "{reply}");
+        up_thread.join().unwrap();
+        bridge_thread.join().unwrap();
+
+        // 2. Closed upstream: returns friendly 200 OK fallback instead of refusing.
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let front2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let front2_addr = front2.local_addr().unwrap();
+        let bridge2 = thread::spawn(move || {
+            let (client, _) = front2.accept().unwrap();
+            forward_or_fallback(client, dead_port);
+        });
+        let mut client2 = TcpStream::connect(front2_addr).unwrap();
+        client2.write_all(b"GET /?code=abc HTTP/1.1\r\n\r\n").unwrap();
+        let mut reply2 = String::new();
+        client2.read_to_string(&mut reply2).unwrap();
+        assert!(reply2.starts_with("HTTP/1.1 200 OK"), "{reply2}");
+        assert!(reply2.contains("return to Skylark"), "{reply2}");
+        bridge2.join().unwrap();
     }
 }
