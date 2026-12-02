@@ -672,7 +672,7 @@ pub(crate) fn resolve_synced_local_file(
         return None;
     }
     let account = accounts.iter().find(|a| a.id == account_id)?;
-    if account.awaiting_selection || !account.keep_state(rel).is_on() {
+    if account.awaiting_selection || !account.is_synced_path(rel) {
         return None;
     }
     let mut local = account.local_dir.clone();
@@ -812,6 +812,8 @@ mod tests {
         std::fs::create_dir_all(&docs).unwrap();
         let report = docs.join("report.txt");
         std::fs::write(&report, b"ok").unwrap();
+        let root_file = dir.path().join("budget.xlsx");
+        std::fs::write(&root_file, b"root").unwrap();
 
         let mut account = Account {
             id: "onedrive".to_owned(),
@@ -832,6 +834,11 @@ mod tests {
         assert_eq!(
             resolve_synced_local_file(std::slice::from_ref(&account), "onedrive", "/Docs/report.txt"),
             Some(report)
+        );
+        // Root-level synced files fast-path locally too.
+        assert_eq!(
+            resolve_synced_local_file(std::slice::from_ref(&account), "onedrive", "/budget.xlsx"),
+            Some(root_file)
         );
         // Unsynced path returns None -> falls back to online-only fetch.
         assert_eq!(
