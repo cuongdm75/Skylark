@@ -636,15 +636,19 @@ fn app_main(mut args: Args) {
                 }));
             });
         }
+        let cloud_accounts = cloud_store::CloudStore::global(cx)
+            .map(|c| c.read(cx).shared_accounts());
+        let mut remote_shell =
+            remote_shell::RemoteShell::new(Arc::new(SystemShell), Arc::clone(&remotes));
+        if let Some(accounts) = cloud_accounts {
+            remote_shell = remote_shell.with_cloud_accounts(accounts);
+        }
         let services = Services {
             fs: Arc::new(arke_remote::RoutingFs::new(
                 Arc::new(RealFs),
                 Arc::clone(&remotes),
             )),
-            shell: Arc::new(remote_shell::RemoteShell::new(
-                Arc::new(SystemShell),
-                Arc::clone(&remotes),
-            )),
+            shell: Arc::new(remote_shell),
             remotes,
         };
         // The integration API (`api.rs`): `WM_COPYDATA` to any window, and the resident pipe.

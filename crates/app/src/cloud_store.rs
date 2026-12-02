@@ -111,11 +111,16 @@ pub(crate) struct SyncingState {
 /// Callback invoked when cloud files change so `arke-remote` can invalidate its metadata LRU.
 pub(crate) type CacheInvalidator = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
 
+/// Thread-safe snapshot of configured cloud accounts for background shell operations
+/// (e.g. `RemoteShell::open` resolving locally synced `cloud://` files without touching the UI).
+pub(crate) type SharedCloudAccounts = Arc<parking_lot::RwLock<Vec<Account>>>;
+
 /// Reactive GPUI store for all DriveCraft cloud accounts, sync status, and activity.
 pub(crate) struct CloudStore {
     engine: Option<EngineHandle>,
     _event_task: Option<Task<()>>,
     cache_invalidator: Option<CacheInvalidator>,
+    shared_accounts: SharedCloudAccounts,
     /// Fatal engine startup error (e.g. missing rclone binary).
     pub(crate) fatal: Option<String>,
     /// Running rclone version and binary path once started.
@@ -184,6 +189,7 @@ impl CloudStore {
                 engine: Some(engine),
                 _event_task: Some(task),
                 cache_invalidator: None,
+                shared_accounts: Arc::new(parking_lot::RwLock::new(Vec::new())),
                 fatal: None,
                 rclone: None,
                 settings: None,
@@ -222,6 +228,11 @@ impl CloudStore {
     /// Registers a callback invoked when cloud files change so `arke-remote` can evict its cache.
     pub(crate) fn set_cache_invalidator(&mut self, invalidator: CacheInvalidator) {
         self.cache_invalidator = Some(invalidator);
+    }
+
+    /// Returns a thread-safe handle to the configured cloud accounts snapshot.
+    pub(crate) fn shared_accounts(&self) -> SharedCloudAccounts {
+        Arc::clone(&self.shared_accounts)
     }
 
     /// Sends a command to `drivecraft-core`.
@@ -499,6 +510,7 @@ impl CloudStore {
                 self.new_folders.retain(|k, _| ids.contains(k));
                 self.errors.retain(|k, _| ids.contains(k));
                 self.prefer_local.retain(|k| ids.contains(k));
+                *self.shared_accounts.write() = s.accounts.clone();
                 self.settings = Some(s);
             }
             Event::SignIn(step) => {
@@ -646,6 +658,30 @@ impl CloudStore {
     }
 }
 
+/// Resolves `cloud://<account_id>/<rel_path>` to its local synced file on disk if the account
+/// keeps that path synced and the file already exists locally.
+///
+/// Rejects unsafe relative paths (`..`, leading `/`, drive letters, backslashes, NUL).
+pub(crate) fn resolve_synced_local_file(
+    accounts: &[Account],
+    account_id: &str,
+    rel_path: &str,
+) -> Option<PathBuf> {
+    let rel = rel_path.trim_matches('/');
+    if rel.is_empty() || !drivecraft_core::settings::is_safe_relative(rel) {
+        return None;
+    }
+    let account = accounts.iter().find(|a| a.id == account_id)?;
+    if account.awaiting_selection || !account.keep_state(rel).is_on() {
+        return None;
+    }
+    let mut local = account.local_dir.clone();
+    for seg in rel.split('/') {
+        local.push(seg);
+    }
+    local.is_file().then_some(local)
+}
+
 /// Returns the web portal URL for a cloud provider id (for "Open in browser").
 pub(crate) fn provider_web_url(provider_id: &str) -> Option<&'static str> {
     match provider_id {
@@ -735,6 +771,7 @@ mod tests {
     fn safe_web_url_allows_https_and_loopback_http() {
         assert!(is_safe_web_url("https://cloud.example.com/login/v2"));
         assert!(is_safe_web_url("https://onedrive.live.com/"));
+        assert!(is_safe_web_url("https://console.cloud.google.com/apis/credentials"));
         assert!(is_safe_web_url("http://localhost:53682/auth"));
         assert!(is_safe_web_url("http://127.0.0.1:8080/callback"));
         assert!(is_safe_web_url("http://localhost"));
@@ -766,5 +803,51 @@ mod tests {
         );
         assert_eq!(CloudStore::parse_cloud_path(Path::new("cloud:///")), None);
         assert_eq!(CloudStore::parse_cloud_path(Path::new(r"C:\Users\me")), None);
+    }
+
+    #[test]
+    fn resolve_synced_local_file_fast_path_and_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("Docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let report = docs.join("report.txt");
+        std::fs::write(&report, b"ok").unwrap();
+
+        let mut account = Account {
+            id: "onedrive".to_owned(),
+            provider: "onedrive".to_owned(),
+            name: "OneDrive".to_owned(),
+            local_dir: dir.path().to_path_buf(),
+            pinned: std::collections::BTreeSet::from(["Docs".to_owned()]),
+            pending_pin: std::collections::BTreeSet::new(),
+            pending_unpin: std::collections::BTreeSet::new(),
+            local_only: std::collections::BTreeSet::new(),
+            blocked_files: std::collections::BTreeSet::new(),
+            skipped_files: std::collections::BTreeSet::new(),
+            needs_resync: false,
+            awaiting_selection: false,
+            needs_sign_in: false,
+        };
+
+        assert_eq!(
+            resolve_synced_local_file(std::slice::from_ref(&account), "onedrive", "/Docs/report.txt"),
+            Some(report)
+        );
+        // Unsynced path returns None -> falls back to online-only fetch.
+        assert_eq!(
+            resolve_synced_local_file(std::slice::from_ref(&account), "onedrive", "Other/file.txt"),
+            None
+        );
+        // Traversal rejected.
+        assert_eq!(
+            resolve_synced_local_file(std::slice::from_ref(&account), "onedrive", "../secret.txt"),
+            None
+        );
+        // While awaiting_selection, never fast-path locally.
+        account.awaiting_selection = true;
+        assert_eq!(
+            resolve_synced_local_file(&[account], "onedrive", "Docs/report.txt"),
+            None
+        );
     }
 }

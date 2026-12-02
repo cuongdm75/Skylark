@@ -11854,3 +11854,59 @@ tray.cloud_open_folder:
   es: Abrir carpeta de la nube
   pt-BR: Abrir pasta da nuvem
   ja: クラウドフォルダーを開く
+cloud.settings_instant_sync:
+  en: Sync automatically on local changes
+  zh-TW: 本機變更時自動同步
+  zh-CN: 本地更改时自动同步
+  de: Bei lokalen Änderungen automatisch synchronisieren
+  es: Sincronizar automáticamente al cambiar archivos locales
+  pt-BR: Sincronizar automaticamente em alterações locais
+  ja: ローカル変更時に自動同期
+cloud.settings_instant_sync_desc:
+  en: Watch synced cloud folders for saves and sync within seconds instead of waiting for the next interval.
+  zh-TW: 監看已同步的雲端資料夾，儲存後數秒內即自動同步，無須等待下次間隔。
+  zh-CN: 监视已同步的云端文件夹，保存后数秒内即自动同步，无需等待下次间隔。
+  de: Überwacht synchronisierte Cloud-Ordner und synchronisiert Änderungen innerhalb weniger Sekunden.
+  es: Observa las carpetas sincronizadas y sincroniza los cambios en segundos sin esperar al próximo intervalo.
+  pt-BR: Monitora pastas sincronizadas e sincroniza alterações em segundos sem esperar o próximo intervalo.
+  ja: 同期済みフォルダーの変更を監視し、次の間隔を待たずに数秒以内に同期します。
+cloud.google_title:
+  en: Google Drive OAuth credentials
+  zh-TW: Google Drive OAuth 憑證
+  zh-CN: Google Drive OAuth 凭据
+  de: Google Drive OAuth-Anmeldedaten
+  es: Credenciales OAuth de Google Drive
+  pt-BR: Credenciais OAuth do Google Drive
+  ja: Google Drive OAuth 認証情報
+cloud.google_steps:
+  en: "1. Open Google Cloud Console and enable the Google Drive API.\n2. Create an OAuth Client ID (Application type: Desktop app).\n3. Add yourself as a Test User under OAuth consent screen.\n4. Paste the Client ID and Client Secret below."
+  zh-TW: "1. 開啟 Google Cloud Console 並啟用 Google Drive API。\n2. 建立 OAuth 用戶端 ID（應用程式類型：電腦版應用程式）。\n3. 在 OAuth 同意畫面中將自己加入測試使用者。\n4. 在下方貼上 Client ID 與 Client Secret。"
+  zh-CN: "1. 打开 Google Cloud Console 并启用 Google Drive API。\n2. 创建 OAuth 客户端 ID（应用类型：桌面应用）。\n3. 在 OAuth 同意屏幕中将自己添加为测试用户。\n4. 在下方粘贴 Client ID 和 Client Secret。"
+  de: "1. Google Cloud Console öffnen und die Google Drive API aktivieren.\n2. OAuth-Client-ID erstellen (Anwendungstyp: Desktop-App).\n3. Sich selbst im OAuth-Zustimmungsbildschirm als Testnutzer hinzufügen.\n4. Client-ID und Client-Secret unten einfügen."
+  es: "1. Abre Google Cloud Console y habilita la API de Google Drive.\n2. Crea un ID de cliente OAuth (Tipo: Aplicación de escritorio).\n3. Añádete como usuario de prueba en la pantalla de consentimiento.\n4. Pega el Client ID y Client Secret abajo."
+  pt-BR: "1. Abra o Google Cloud Console e ative a API do Google Drive.\n2. Crie um ID de cliente OAuth (Tipo: App para computador).\n3. Adicione-se como usuário de teste na tela de consentimento.\n4. Cole o Client ID e o Client Secret abaixo."
+  ja: "1. Google Cloud Console を開き、Google Drive API を有効にします。\n2. OAuth クライアント ID（デスクトップ アプリ）を作成します。\n3. OAuth 同意画面で自分をテスト ユーザーに追加します。\n4. 下に Client ID と Client Secret を貼り付けます。"
+cloud.google_client_id:
+  en: Client ID
+  zh-TW: Client ID
+  zh-CN: Client ID
+  de: Client-ID
+  es: Client ID
+  pt-BR: Client ID
+  ja: Client ID
+cloud.google_client_secret:
+  en: Client Secret
+  zh-TW: Client Secret
+  zh-CN: Client Secret
+  de: Client-Secret
+  es: Client Secret
+  pt-BR: Client Secret
+  ja: Client Secret
+cloud.google_open_console:
+  en: Open Google Cloud Console
+  zh-TW: 開啟 Google Cloud Console
+  zh-CN: 打开 Google Cloud Console
+  de: Google Cloud Console öffnen
+  es: Abrir Google Cloud Console
+  pt-BR: Abrir Google Cloud Console
+  ja: Google Cloud Console を開く

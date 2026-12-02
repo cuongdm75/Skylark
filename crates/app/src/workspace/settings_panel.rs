@@ -2066,16 +2066,15 @@ impl Workspace {
             return Vec::new();
         };
         let store = store_entity.read(cx);
-        let (interval, download_blocked, check_updates) = store.settings.as_ref().map_or(
-            (10_u64, false, true),
-            |st| {
+        let (interval, sync_on_local_changes, download_blocked, check_updates) =
+            store.settings.as_ref().map_or((10_u64, true, false, true), |st| {
                 (
                     st.sync_interval_minutes,
+                    st.sync_on_local_changes,
                     st.download_blocked_files,
                     st.check_updates,
                 )
-            },
-        );
+            });
         let blocked_count = store.blocked_files_count();
         let blocked_desc = if blocked_count > 0 {
             format!("{} ({blocked_count})", t!("cloud.settings_blocked_desc"))
@@ -2113,6 +2112,19 @@ impl Workspace {
         }
 
         let rows = vec![
+            card(
+                Icon::Bolt,
+                t!("cloud.settings_instant_sync"),
+                Some(t!("cloud.settings_instant_sync_desc")),
+                arke_ui::components::Switch::new("cloud-instant-sync", sync_on_local_changes)
+                    .key_stop()
+                    .on_toggle(|on, _, cx| {
+                        if let Some(s) = crate::cloud_store::CloudStore::global(cx) {
+                            s.read(cx).update_prefs(|p| p.sync_on_local_changes = on);
+                        }
+                    })
+                    .into_any_element(),
+            ),
             card(
                 Icon::Refresh,
                 t!("cloud.settings_interval"),

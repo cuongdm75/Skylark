@@ -710,8 +710,137 @@ pub(crate) fn test_remotes_with(
 pub(crate) struct RemoteShell {
     inner: Arc<dyn Shell>,
     remotes: Arc<Remotes>,
+    /// Snapshot of configured Skylark Cloud accounts for local fast-path opening.
+    cloud_accounts: Option<crate::cloud_store::SharedCloudAccounts>,
+    /// Lazy watcher that uploads edits made to online-only `cloud://` cache files back to the cloud.
+    edit_back: Mutex<Option<CloudEditBack>>,
     /// Remote items last copied or cut to the clipboard.
     clip: Mutex<Option<ClipRecord>>,
+}
+
+/// Lightweight edit-back watcher for online-only `cloud://` files opened in external Windows apps.
+struct CloudEditBack {
+    tx: flume::Sender<(PathBuf, RemoteUrl, Option<SystemTime>, u64)>,
+}
+
+impl CloudEditBack {
+    fn spawn(remotes: Arc<Remotes>) -> Self {
+        let (tx, rx) = flume::unbounded::<(PathBuf, RemoteUrl, Option<SystemTime>, u64)>();
+        let cache_dir = remotes.cache_dir().to_path_buf();
+        crate::explorer::spawn_thread("cloud-edit-back", move || {
+            use notify::{RecursiveMode, Watcher};
+            use std::collections::HashMap;
+            use std::time::{Duration, Instant};
+
+            struct Watched {
+                url: RemoteUrl,
+                last_mtime: Option<SystemTime>,
+                last_len: u64,
+                dirty_since: Option<Instant>,
+                last_seen: Instant,
+            }
+
+            let (fs_tx, fs_rx) = flume::unbounded::<PathBuf>();
+            let _watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                if let Ok(ev) = res {
+                    for p in ev.paths {
+                        let _ = fs_tx.send(p);
+                    }
+                }
+            })
+            .and_then(|mut w| {
+                let _ = std::fs::create_dir_all(&cache_dir);
+                w.watch(&cache_dir, RecursiveMode::Recursive)?;
+                Ok(w)
+            })
+            .ok();
+
+            let mut tracked: HashMap<PathBuf, Watched> = HashMap::new();
+            let debounce = Duration::from_secs(2);
+            let max_age = Duration::from_secs(2 * 60 * 60);
+
+            loop {
+                let timeout = if tracked.values().any(|w| w.dirty_since.is_some()) {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(30)
+                };
+                if let Ok(item) = rx.recv_timeout(timeout) {
+                    tracked.insert(
+                        item.0,
+                        Watched {
+                            url: item.1,
+                            last_mtime: item.2,
+                            last_len: item.3,
+                            dirty_since: None,
+                            last_seen: Instant::now(),
+                        },
+                    );
+                }
+                while let Ok(item) = rx.try_recv() {
+                    tracked.insert(
+                        item.0,
+                        Watched {
+                            url: item.1,
+                            last_mtime: item.2,
+                            last_len: item.3,
+                            dirty_since: None,
+                            last_seen: Instant::now(),
+                        },
+                    );
+                }
+                while let Ok(changed) = fs_rx.try_recv() {
+                    if let Some(entry) = tracked.get_mut(&changed) {
+                        entry.dirty_since = Some(Instant::now());
+                        entry.last_seen = Instant::now();
+                    }
+                }
+                let now = Instant::now();
+                let mut to_upload = Vec::new();
+                for (path, entry) in &mut tracked {
+                    if entry.dirty_since.is_some_and(|t| now.duration_since(t) >= debounce) {
+                        entry.dirty_since = None;
+                        if let Ok(meta) = std::fs::metadata(path) {
+                            let mtime = meta.modified().ok();
+                            let len = meta.len();
+                            if mtime != entry.last_mtime || len != entry.last_len {
+                                entry.last_mtime = mtime;
+                                entry.last_len = len;
+                                to_upload.push((path.clone(), entry.url.clone(), len));
+                            }
+                        }
+                    }
+                }
+                for (path, url, len) in to_upload {
+                    if let Ok(mut file) = std::fs::File::open(&path) {
+                        let sink = NoTransferSink;
+                        if let Err(err) = remotes.upload_file(&path, &url, &mut file, len, &sink) {
+                            log::warn!("cloud edit-back upload failed for {url}: {err}");
+                        } else {
+                            remotes.invalidate_cloud_cache(&url.host, None);
+                        }
+                    }
+                }
+                tracked.retain(|p, e| p.is_file() && now.duration_since(e.last_seen) < max_age);
+            }
+        });
+        Self { tx }
+    }
+
+    fn track(&self, local: PathBuf, url: RemoteUrl) {
+        let (mtime, len) = std::fs::metadata(&local)
+            .map_or((None, 0), |m| (m.modified().ok(), m.len()));
+        let _ = self.tx.send((local, url, mtime, len));
+    }
+}
+
+struct NoTransferSink;
+
+impl arke_remote::TransferSink for NoTransferSink {
+    fn add_bytes(&self, _: u64) {}
+    fn cancelled(&self) -> bool {
+        false
+    }
 }
 
 /// Remote items Arke put on the clipboard: pasted inside Arke, the originals are copied or moved
@@ -729,8 +858,19 @@ impl RemoteShell {
         Self {
             inner,
             remotes,
+            cloud_accounts: None,
+            edit_back: Mutex::new(None),
             clip: Mutex::new(None),
         }
+    }
+
+    /// Attaches the shared Skylark Cloud accounts snapshot for instant local-file opening.
+    pub(crate) fn with_cloud_accounts(
+        mut self,
+        accounts: crate::cloud_store::SharedCloudAccounts,
+    ) -> Self {
+        self.cloud_accounts = Some(accounts);
+        self
     }
 
     /// Remote items on the clipboard as virtual files, nothing downloaded (#529). `None` if they
@@ -1052,8 +1192,25 @@ impl Shell for RemoteShell {
         match remote(path) {
             // A downloaded copy has no folder to step through.
             Some(url) => {
+                if url.scheme.is_cloud()
+                    && let Some(accounts) = &self.cloud_accounts
+                    && let Some(local_synced) = crate::cloud_store::resolve_synced_local_file(
+                        &accounts.read(),
+                        &url.host,
+                        &url.path,
+                    )
+                {
+                    return self.inner.open(&local_synced, None);
+                }
                 let local = self.remotes.fetch(&url, OPEN_MAX)?;
-                self.inner.open(&local, None)
+                self.inner.open(&local, None)?;
+                if url.scheme.is_cloud() {
+                    let mut guard = self.edit_back.lock();
+                    let watcher =
+                        guard.get_or_insert_with(|| CloudEditBack::spawn(Arc::clone(&self.remotes)));
+                    watcher.track(local, url);
+                }
+                Ok(())
             }
             None => self.inner.open(path, sort),
         }

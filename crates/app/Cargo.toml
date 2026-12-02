@@ -28,6 +28,7 @@ arke-ui.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 flume.workspace = true
+notify.workspace = true
 log.workspace = true
 env_logger.workspace = true
 unicode-segmentation.workspace = true

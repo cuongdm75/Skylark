@@ -3,7 +3,8 @@
 
 use arke_ui::components::{Button, ButtonSize, ButtonVariant, DialogButtons};
 use drivecraft_core::{
-    Command, SignIn, SignInStep, available_providers, provider, provider_label,
+    Command, SignIn, SignInStep, available_providers, is_valid_oauth_credential, provider,
+    provider_label,
 };
 use gpui::{
     App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding,
@@ -59,6 +60,7 @@ pub(crate) enum CloudDialogEvent {
 enum AuthSubStep {
     PickProvider,
     ProviderField { provider_id: String },
+    OAuthClient { provider_id: String },
     Password {
         provider_id: String,
         account_id: Option<String>,
@@ -71,6 +73,8 @@ pub(crate) struct CloudDialog {
     sub_step: AuthSubStep,
     focus: FocusHandle,
     field_input: Entity<TextInput>,
+    client_id_input: Entity<TextInput>,
+    client_secret_input: Entity<TextInput>,
     user_input: Entity<TextInput>,
     password_input: Entity<TextInput>,
     code_input: Entity<TextInput>,
@@ -99,6 +103,12 @@ impl CloudDialog {
     ) -> Self {
         let focus = cx.focus_handle();
         let field_input = cx.new(|cx| TextInput::new("https://cloud.example.com", cx));
+        let client_id_input = cx.new(|cx| TextInput::new("123456.apps.googleusercontent.com", cx));
+        let client_secret_input = cx.new(|cx| {
+            let mut input = TextInput::new("", cx);
+            input.set_masked(true, cx);
+            input
+        });
         let user_input = cx.new(|cx| TextInput::new("", cx));
         let password_input = cx.new(|cx| {
             let mut input = TextInput::new("", cx);
@@ -110,6 +120,8 @@ impl CloudDialog {
 
         let mut subscriptions: Vec<Subscription> = [
             &field_input,
+            &client_id_input,
+            &client_secret_input,
             &user_input,
             &password_input,
             &code_input,
@@ -182,6 +194,8 @@ impl CloudDialog {
             sub_step,
             focus,
             field_input,
+            client_id_input,
+            client_secret_input,
             user_input,
             password_input,
             code_input,
@@ -241,6 +255,22 @@ impl CloudDialog {
                     self.sub_step = AuthSubStep::PickProvider;
                 }
             }
+            AuthSubStep::OAuthClient { provider_id } => {
+                let client_id = self.client_id_input.read(cx).text().trim().to_owned();
+                let client_secret = self.client_secret_input.read(cx).text().trim().to_owned();
+                if is_valid_oauth_credential(&client_id)
+                    && is_valid_oauth_credential(&client_secret)
+                {
+                    self.client_secret_input
+                        .update(cx, |i, cx| i.set_text(String::new(), cx));
+                    store.read(cx).send(Command::AddAccountWithClient {
+                        provider: provider_id,
+                        client_id,
+                        client_secret,
+                    });
+                    self.sub_step = AuthSubStep::PickProvider;
+                }
+            }
             AuthSubStep::Password {
                 provider_id,
                 account_id,
@@ -288,6 +318,16 @@ impl CloudDialog {
             };
             let handle = self.user_input.focus_handle(cx);
             window.focus(&handle, cx);
+        } else if matches!(p.sign_in, SignIn::BrowserWithClient { .. }) {
+            self.client_id_input
+                .update(cx, |i, cx| i.set_text(String::new(), cx));
+            self.client_secret_input
+                .update(cx, |i, cx| i.set_text(String::new(), cx));
+            self.sub_step = AuthSubStep::OAuthClient {
+                provider_id: provider_id.to_owned(),
+            };
+            let handle = self.client_id_input.focus_handle(cx);
+            window.focus(&handle, cx);
         } else if p.field.is_some() {
             self.field_input.update(cx, |i, cx| i.set_text(String::new(), cx));
             self.sub_step = AuthSubStep::ProviderField {
@@ -324,6 +364,9 @@ impl CloudDialog {
         match &self.sub_step {
             AuthSubStep::ProviderField { provider_id } => {
                 self.render_provider_field(provider_id, cx)
+            }
+            AuthSubStep::OAuthClient { provider_id } => {
+                self.render_oauth_client_form(provider_id, cx)
             }
             AuthSubStep::Password {
                 provider_id,
@@ -428,6 +471,73 @@ impl CloudDialog {
                 ),
                 Button::new("cloud-field-ok", t!("cloud.sign_in_submit").into_owned())
                     .disabled(!valid)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.submit_active_form(window, cx);
+                    })),
+            ))
+    }
+
+    fn render_oauth_client_form(&self, provider_id: &str, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(SignIn::BrowserWithClient { console_url, .. }) =
+            provider(provider_id).map(|p| &p.sign_in)
+        else {
+            return self.render_provider_picker(cx);
+        };
+        let console_url = *console_url;
+        let id_ok = is_valid_oauth_credential(self.client_id_input.read(cx).text().trim());
+        let secret_ok = is_valid_oauth_credential(self.client_secret_input.read(cx).text().trim());
+        let ready = id_ok && secret_ok;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme::s_12())
+            .child(
+                div()
+                    .text_size(theme::fs_15())
+                    .font_weight(theme::FW_STRONG)
+                    .text_color(theme::text())
+                    .child(t!("cloud.google_title").into_owned()),
+            )
+            .child(
+                div()
+                    .text_size(theme::fs_12())
+                    .text_color(theme::text_muted())
+                    .child(t!("cloud.google_steps").into_owned()),
+            )
+            .child(
+                div().flex().child(
+                    Button::new(
+                        "cloud-google-console",
+                        t!("cloud.google_open_console").into_owned(),
+                    )
+                    .icon(Icon::External)
+                    .on_click(move |_, _, _| open_web_url(console_url)),
+                ),
+            )
+            .child(
+                div()
+                    .text_size(theme::fs_12())
+                    .text_color(theme::text_muted())
+                    .child(t!("cloud.google_client_id").into_owned()),
+            )
+            .child(self.client_id_input.clone())
+            .child(
+                div()
+                    .text_size(theme::fs_12())
+                    .text_color(theme::text_muted())
+                    .child(t!("cloud.google_client_secret").into_owned()),
+            )
+            .child(self.client_secret_input.clone())
+            .child(DialogButtons::new(
+                Button::new("cloud-oauth-back", t!("confirm.cancel").into_owned()).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.sub_step = AuthSubStep::PickProvider;
+                        cx.notify();
+                    }),
+                ),
+                Button::new("cloud-oauth-submit", t!("cloud.sign_in_submit").into_owned())
+                    .disabled(!ready)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.submit_active_form(window, cx);
                     })),
