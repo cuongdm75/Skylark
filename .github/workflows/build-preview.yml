@@ -21,7 +21,7 @@ jobs:
   build-preview:
     name: Build & Package Windows x64 Preview
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
@@ -67,9 +67,12 @@ jobs:
             throw "Expected release binary not found at $appExe"
           }
 
-          $rcloneCandidates = Get-ChildItem -Path "target\release\build\drivecraft-core-*\out\v1.76.0\rclone.exe" -ErrorAction SilentlyContinue
+          $rcloneCandidates = @(
+            Get-ChildItem -Path "target\release\build\drivecraft-core\*\out\v1.76.0\rclone.exe" -ErrorAction SilentlyContinue
+            Get-ChildItem -Path "target\release\build\drivecraft-core-*\out\v1.76.0\rclone.exe" -ErrorAction SilentlyContinue
+          )
           if (-not $rcloneCandidates) {
-            throw "SHA-256-verified rclone.exe not found under target\release\build\drivecraft-core-*\out\v1.76.0\rclone.exe"
+            throw "SHA-256-verified rclone.exe not found under target\release\build\drivecraft-core\*\out\v1.76.0\rclone.exe"
           }
           $rcloneExe = ($rcloneCandidates | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).FullName
           Write-Host "Using SHA-256-verified rclone.exe: $rcloneExe"
