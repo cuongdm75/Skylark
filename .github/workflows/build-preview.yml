@@ -3,11 +3,12 @@ name: Build Windows Preview
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -57,7 +58,7 @@ jobs:
         shell: pwsh
         run: cargo build --release -p arke-app
 
-      - name: Package portable Windows preview zip
+      - name: Package portable Windows preview zip & SHA-256
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -90,12 +91,84 @@ jobs:
           $zipPath = "dist\Skylark-windows-x64-preview.zip"
           Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
 
-          Get-Item $zipPath | Format-List Name, Length, FullName
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = "$zipPath.sha256"
+          "$hash  Skylark-windows-x64-preview.zip" | Set-Content -Path $shaPath -NoNewline -Encoding ascii
+
+          Get-Item $zipPath, $shaPath | Format-List Name, Length, FullName
+          Get-Content $shaPath
 
       - name: Upload Windows preview artifact
         uses: actions/upload-artifact@v4
         with:
           name: Skylark-windows-x64-preview
-          path: dist/Skylark-windows-x64-preview.zip
+          path: |
+            dist/Skylark-windows-x64-preview.zip
+            dist/Skylark-windows-x64-preview.zip.sha256
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $zip = "dist\Skylark-windows-x64-preview.zip"
+          $sha = "dist\Skylark-windows-x64-preview.zip.sha256"
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $shaLine = (Get-Content $sha -Raw).Trim()
+
+          $notesLines = if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $tag = $env:GITHUB_REF_NAME
+            $title = "Skylark $tag (Windows x64)"
+            $isPrerelease = $false
+            @(
+              "Portable Windows x64 release of **Skylark** (``$tag``, commit ``$shortSha``)."
+              ""
+              "### Contents"
+              "- ``Skylark.exe`` (unified GPUI Windows Explorer + multi-cloud sync)"
+              "- ``rclone.exe`` (v1.76.0, SHA-256 verified at build time)"
+              "- ``README.md``, ``LICENSE``, ``THIRD_PARTY_NOTICES.md``"
+              ""
+              "### SHA-256"
+              "``````text"
+              $shaLine
+              "``````"
+            )
+          } else {
+            $tag = "preview"
+            $title = "Skylark Preview (Windows x64)"
+            $isPrerelease = $true
+            @(
+              "Rolling Windows x64 preview build of **Skylark** from ``main`` (commit ``$shortSha``, run #$env:GITHUB_RUN_NUMBER)."
+              ""
+              "### Contents"
+              "- ``Skylark.exe`` (unified GPUI Windows Explorer + multi-cloud sync)"
+              "- ``rclone.exe`` (v1.76.0, SHA-256 verified at build time)"
+              "- ``README.md``, ``LICENSE``, ``THIRD_PARTY_NOTICES.md``"
+              ""
+              "### SHA-256"
+              "``````text"
+              $shaLine
+              "``````"
+            )
+          }
+          $notes = $notesLines -join "`n"
+
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+
+          $extraArgs = @()
+          if ($isPrerelease) { $extraArgs += "--prerelease" }
+
+          if ($exists) {
+            gh release upload $tag $zip $sha --clobber
+            gh release edit $tag --title $title --notes $notes --target $env:GITHUB_SHA @extraArgs
+          } else {
+            gh release create $tag $zip $sha --title $title --notes $notes --target $env:GITHUB_SHA @extraArgs
+          }
