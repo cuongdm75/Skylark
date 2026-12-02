@@ -585,10 +585,12 @@ impl CloudBackend for RcloneClient {
             if sink.cancelled() {
                 return Err(RemoteError::Cancelled);
             }
+            let src_dir_str = src_dir.to_string_lossy();
+            let clean_dir = src_dir_str.strip_prefix(r"\\?\").unwrap_or(&src_dir_str);
             let _ = self.rc_post(
                 "operations/copyfile",
                 &json!({
-                    "srcFs": src_dir.to_string_lossy(),
+                    "srcFs": clean_dir,
                     "srcRemote": src_name.to_string_lossy(),
                     "dstFs": format!("{account}:"),
                     "dstRemote": rel,

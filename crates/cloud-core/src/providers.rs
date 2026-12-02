@@ -36,6 +36,14 @@ pub struct Provider {
 pub enum SignIn {
     /// On the website of the provider, in the browser (OAuth).
     Browser,
+    /// In the browser (OAuth) using the user's own OAuth Client ID and Client Secret
+    /// (for example Google Drive, where rclone's shared client ID is deprecated).
+    BrowserWithClient {
+        /// Short instructions shown above the Client ID / Client Secret fields.
+        hint: &'static str,
+        /// HTTPS URL to the provider's developer credentials console.
+        console_url: &'static str,
+    },
     /// With a user name and a password in DriveCraft, and then a code that
     /// the provider sends. The password goes to rclone through its local
     /// API, never on a command line. After the sign-in, DriveCraft removes
@@ -111,13 +119,14 @@ pub const PROVIDERS: &[Provider] = &[
         // real files: a local export of them is not safe in a two-way sync
         // (deleting the export deletes the document). They stay only online.
         options: &[("scope", "drive"), ("skip_gdocs", "true")],
-        // rclone's shared Google client ID stops working during 2026, and
-        // rclone 1.76 refuses it by default. Google Drive needs a client ID
-        // of its own first (a Google Cloud project, and Google's review of
-        // the "drive" scope).
-        available: false,
+        // Enabled via Bring-Your-Own OAuth Client ID & Secret (Desktop app) so
+        // users are not blocked by rclone's deprecated shared Google client ID.
+        available: true,
         field: None,
-        sign_in: SignIn::Browser,
+        sign_in: SignIn::BrowserWithClient {
+            hint: "Google requires your own OAuth Client ID and Client Secret (Desktop app) from Google Cloud Console.",
+            console_url: "https://console.cloud.google.com/apis/credentials",
+        },
         computer_wins: false,
     },
     Provider {
@@ -269,9 +278,42 @@ pub fn provider_label(id: &str) -> &str {
     provider(id).map_or(id, |p| p.label)
 }
 
+/// Validates a user-supplied OAuth Client ID or Client Secret before passing it
+/// to rclone via env/RC API. Rejects empty, whitespace, control chars, and
+/// leading `-` (CLI flag injection).
+pub fn is_valid_oauth_credential(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 512
+        && !trimmed.starts_with('-')
+        && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn google_drive_is_available_and_oauth_credentials_are_validated() {
+        assert!(available_providers().any(|p| p.id == "drive"));
+        let drive = provider("drive").unwrap();
+        assert!(matches!(drive.sign_in, SignIn::BrowserWithClient { .. }));
+
+        assert!(is_valid_oauth_credential(
+            "1234567890-abc123def.apps.googleusercontent.com"
+        ));
+        assert!(is_valid_oauth_credential("GOCSPX-abc_123-XYZ"));
+        for bad in [
+            "",
+            "   ",
+            "has space",
+            "line1\nline2",
+            "--config=/etc/passwd",
+            "bad\0null",
+        ] {
+            assert!(!is_valid_oauth_credential(bad), "must reject {bad:?}");
+        }
+    }
 
     #[test]
     fn every_provider_is_complete_and_unique() {

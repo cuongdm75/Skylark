@@ -25,6 +25,9 @@ pub struct Settings {
     /// Asks GitHub once a day for a new version, when no package manager
     /// updates DriveCraft (`update::wanted`). On by default.
     pub check_updates: bool,
+    /// Watches synced local folders for changes and triggers a debounced sync
+    /// automatically instead of waiting for `sync_interval_minutes`. On by default.
+    pub sync_on_local_changes: bool,
     /// The accounts, in the order of the sidebar.
     pub accounts: Vec<Account>,
 }
@@ -37,6 +40,7 @@ impl Default for Settings {
             download_blocked_files: false,
             start_at_login: true,
             check_updates: true,
+            sync_on_local_changes: true,
             accounts: Vec::new(),
         }
     }

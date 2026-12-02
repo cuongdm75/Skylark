@@ -19,7 +19,7 @@ use parking_lot::RwLock;
 use serde_json::{Value, json};
 
 use crate::nextcloud::Login;
-use crate::providers::{SignIn, provider_label, provider_of_remote};
+use crate::providers::{SignIn, is_valid_oauth_credential, provider_label, provider_of_remote};
 use crate::rclone::{
     Rclone, SharedRcloneEndpoint, command as rclone_command, config_section, default_config_file,
     find_binary, write_private,
@@ -30,6 +30,7 @@ use crate::settings::{
 };
 use crate::signin::{ConfigStep, SignInStep, config_step, expired};
 use crate::snapshot::{ChangeKind, FileChange, Snapshot, added, diff, mark_conflicts};
+use crate::watcher::{DebounceState, LocalWatcher};
 
 #[derive(Debug)]
 pub enum Command {
@@ -41,6 +42,15 @@ pub enum Command {
     AddAccount {
         provider: String,
         value: Option<String>,
+    },
+    /// Signs in to a new account of a `SignIn::BrowserWithClient` provider
+    /// (for example Google Drive) using the user's own OAuth Client ID and
+    /// Client Secret. Credentials are passed only via env vars and the local
+    /// loopback RC API, never on command-line arguments.
+    AddAccountWithClient {
+        provider: String,
+        client_id: String,
+        client_secret: String,
     },
     /// Signs out: removes the account and its rclone remote. With
     /// `trash_folder`, a last sync runs first; only after it succeeds does
@@ -122,6 +132,7 @@ pub struct Prefs {
     pub download_blocked_files: bool,
     pub start_at_login: bool,
     pub check_updates: bool,
+    pub sync_on_local_changes: bool,
 }
 
 impl Prefs {
@@ -131,6 +142,7 @@ impl Prefs {
             download_blocked_files: s.download_blocked_files,
             start_at_login: s.start_at_login,
             check_updates: s.check_updates,
+            sync_on_local_changes: s.sync_on_local_changes,
         }
     }
 }
@@ -381,6 +393,9 @@ struct Engine {
     /// True when this install checks for updates (`update::wanted`).
     update_wanted: bool,
     last_update_check: Option<Instant>,
+    /// OS-native watcher for instant debounced sync on local changes.
+    watcher: Option<LocalWatcher>,
+    debounce: DebounceState,
 }
 
 /// The time between two update checks.
@@ -414,6 +429,9 @@ struct SignInRun {
     /// sign-in as a different user must not change it: bisync would see
     /// different files and delete the local copies.
     webdav_url: Option<String>,
+    /// User-supplied OAuth `(client_id, client_secret)` to persist into
+    /// `rclone.conf` via loopback RC `config/update` after OAuth completes.
+    persist_client: Option<(String, String)>,
 }
 
 impl SignInRun {
@@ -480,6 +498,8 @@ impl Engine {
             rclone_exits: Vec::new(),
             update_wanted: crate::update::wanted(),
             last_update_check: None,
+            watcher: LocalWatcher::new(),
+            debounce: DebounceState::default(),
         })
     }
 
@@ -513,6 +533,7 @@ impl Engine {
         self.forget_stale_passwords();
         self.refresh_about_all();
         self.check_all_local_folders();
+        self.sync_watches();
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
@@ -531,6 +552,11 @@ impl Engine {
     fn handle(&mut self, cmd: Command) {
         match cmd {
             Command::AddAccount { provider, value } => self.connect_account(provider, value),
+            Command::AddAccountWithClient {
+                provider,
+                client_id,
+                client_secret,
+            } => self.connect_account_with_client(provider, client_id, client_secret),
             Command::SignInAgain(id) => self.sign_in_again(&id),
             Command::SignInWithPassword {
                 provider,
@@ -644,10 +670,16 @@ impl Engine {
             return;
         };
         if !matches!(p.sign_in, SignIn::Browser | SignIn::LoginFlow) {
-            self.error(
-                None,
-                format!("Cannot connect the account: {} needs a password.", p.label),
-            );
+            let msg = match p.sign_in {
+                SignIn::BrowserWithClient { .. } => {
+                    format!(
+                        "Cannot connect the account: {} needs your OAuth Client ID and Client Secret.",
+                        p.label
+                    )
+                }
+                _ => format!("Cannot connect the account: {} needs a password.", p.label),
+            };
+            self.error(None, msg);
             return;
         }
         if self.sign_in_runs() {
@@ -685,6 +717,7 @@ impl Engine {
             state: None,
             stop: None,
             webdav_url: None,
+            persist_client: None,
         };
         if matches!(p.sign_in, SignIn::LoginFlow) {
             // The value of the field is the server address.
@@ -697,6 +730,64 @@ impl Engine {
             }
             return;
         }
+        self.browser_sign_in(run, Some(options));
+    }
+
+    /// Connects a `SignIn::BrowserWithClient` provider (e.g. Google Drive)
+    /// using user-supplied OAuth `client_id` and `client_secret`.
+    /// Credentials are passed via env vars (`RCLONE_<BACKEND>_CLIENT_ID` /
+    /// `RCLONE_<BACKEND>_CLIENT_SECRET`) during OAuth and persisted into
+    /// `rclone.conf` via loopback RC `config/update` on completion.
+    fn connect_account_with_client(
+        &mut self,
+        provider: String,
+        client_id: String,
+        client_secret: String,
+    ) {
+        let Some(p) = crate::providers::provider(&provider).filter(|p| p.available) else {
+            self.error(None, format!("DriveCraft does not support \"{provider}\"."));
+            return;
+        };
+        if !matches!(p.sign_in, SignIn::BrowserWithClient { .. }) {
+            self.error(
+                None,
+                format!(
+                    "Cannot connect the account: {} does not use custom OAuth credentials.",
+                    p.label
+                ),
+            );
+            return;
+        }
+        let client_id = client_id.trim().to_string();
+        let client_secret = client_secret.trim().to_string();
+        if !is_valid_oauth_credential(&client_id) || !is_valid_oauth_credential(&client_secret) {
+            self.error(
+                None,
+                "Cannot connect the account: enter a valid OAuth Client ID and Client Secret."
+                    .into(),
+            );
+            return;
+        }
+        if self.sign_in_runs() {
+            return;
+        }
+        let options: Vec<(String, String)> = p
+            .options
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let id = self.unused_remote(&provider);
+        let run = SignInRun {
+            id,
+            provider,
+            again: false,
+            forget: Vec::new(),
+            restart: false,
+            state: None,
+            stop: None,
+            webdav_url: None,
+            persist_client: Some((client_id, client_secret)),
+        };
         self.browser_sign_in(run, Some(options));
     }
 
@@ -767,15 +858,27 @@ impl Engine {
         all.append(&mut args);
         let binary = self.binary.clone();
         let tx = self.self_tx.clone();
+        let extra_env: Vec<(String, String)> = match &run.persist_client {
+            Some((cid, csec)) => {
+                let prefix = format!("RCLONE_{}", backend.to_ascii_uppercase());
+                vec![
+                    (format!("{prefix}_CLIENT_ID"), cid.clone()),
+                    (format!("{prefix}_CLIENT_SECRET"), csec.clone()),
+                ]
+            }
+            None => Vec::new(),
+        };
         self.signing_in = Some(run);
         thread::spawn(move || {
             let bridge_stop = Arc::new(AtomicBool::new(false));
             let bridge = spawn_oauth_ipv6_bridge(bridge_stop.clone());
-            let result = rclone_command(&binary)
-                .args(&all)
+            let mut cmd = rclone_command(&binary);
+            cmd.args(&all)
+                .envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::null());
+            let result = cmd
                 .spawn()
                 .map_err(|e| e.to_string())
                 .and_then(|child| wait_for_sign_in(child, SIGN_IN_TIMEOUT, &stop));
@@ -794,7 +897,10 @@ impl Engine {
         let Some(p) = crate::providers::provider(&account.provider) else {
             return;
         };
-        if !matches!(p.sign_in, SignIn::Browser | SignIn::LoginFlow) {
+        if !matches!(
+            p.sign_in,
+            SignIn::Browser | SignIn::BrowserWithClient { .. } | SignIn::LoginFlow
+        ) {
             self.error(
                 Some(id),
                 format!("Type your password to sign in to {} again.", p.label),
@@ -813,6 +919,7 @@ impl Engine {
             state: None,
             stop: None,
             webdav_url: None,
+            persist_client: None,
         };
         if matches!(p.sign_in, SignIn::LoginFlow) {
             // The same server and the same user as before.
@@ -1005,6 +1112,7 @@ impl Engine {
             state: None,
             stop: None,
             webdav_url: None,
+            persist_client: None,
         };
         if again && !session_keys.is_empty() {
             // Without the old session, rclone signs in with the password.
@@ -1153,6 +1261,27 @@ impl Engine {
     }
 
     fn sign_in_finish(&mut self, run: SignInRun) {
+        if let Some((cid, csec)) = &run.persist_client {
+            // Persist user-supplied OAuth client credentials into rclone.conf
+            // via the private loopback RC API (never on CLI args) so rclone rcd
+            // uses them on every future token refresh and API call.
+            if let Err(e) = self.rc.call(
+                "config/update",
+                json!({
+                    "name": run.id,
+                    "parameters": {
+                        "client_id": cid,
+                        "client_secret": csec,
+                    },
+                    "opt": { "nonInteractive": true },
+                }),
+            ) {
+                let _ = self.rc.call("config/delete", json!({ "name": run.id }));
+                self.error(None, format!("Cannot save OAuth client credentials: {e:#}"));
+                return;
+            }
+            let _ = self.rc.call("fscache/clear", json!({}));
+        }
         if !run.again {
             if let Err(e) = self.add_account(run.id.clone(), run.provider.clone()) {
                 let _ = self.rc.call("config/delete", json!({ "name": run.id }));
@@ -1435,6 +1564,7 @@ impl Engine {
     fn update_prefs(&mut self, p: Prefs) {
         self.settings.sync_interval_minutes = p.sync_interval_minutes.max(1);
         self.settings.start_at_login = p.start_at_login;
+        self.settings.sync_on_local_changes = p.sync_on_local_changes;
         if p.check_updates && !self.settings.check_updates {
             self.last_update_check = None;
         }
@@ -1704,6 +1834,7 @@ impl Engine {
     fn tick(&mut self) {
         self.check_rclone();
         self.check_update();
+        self.poll_watcher();
         if self.sync.is_some() {
             self.poll_job();
             return;
@@ -1772,8 +1903,10 @@ impl Engine {
             }
         };
         self.sync = Some(RunningSync::new(id));
+        self.debounce.set_syncing(Some(id.to_string()), Instant::now());
         if let Err(e) = self.start_bisync(phase) {
             self.sync = None;
+            self.debounce.set_syncing(None, Instant::now());
             if let Some(r) = self.runtimes.get_mut(id) {
                 r.last_sync = Some(Instant::now());
             }
@@ -2198,6 +2331,7 @@ impl Engine {
     // ----- helpers -----
 
     fn finish(&mut self, id: &str, ok: bool, message: String) {
+        self.debounce.set_syncing(None, Instant::now());
         if let Some(r) = self.runtimes.get_mut(id) {
             r.last_ok = ok;
         }
@@ -2282,10 +2416,41 @@ impl Engine {
         });
     }
 
+    fn sync_watches(&mut self) {
+        if let Some(watcher) = self.watcher.as_mut() {
+            watcher.sync_watches(self.settings.sync_on_local_changes, &self.settings.accounts);
+        }
+    }
+
+    fn poll_watcher(&mut self) {
+        if !self.settings.sync_on_local_changes {
+            return;
+        }
+        let paths = match self.watcher.as_ref() {
+            Some(w) => w.drain_paths(),
+            None => return,
+        };
+        let now = Instant::now();
+        for path in paths {
+            if let Some(account) = self
+                .settings
+                .accounts
+                .iter()
+                .find(|a| path.starts_with(&a.local_dir))
+            {
+                self.debounce.record_event(account, &path, now);
+            }
+        }
+        for id in self.debounce.take_due(now) {
+            self.mark_due(&id);
+        }
+    }
+
     fn save(&mut self) {
         if let Err(e) = self.settings.save() {
             self.error(None, format!("Cannot save the settings: {e:#}"));
         }
+        self.sync_watches();
         self.emit.send(Event::Settings(self.settings.clone()));
     }
 

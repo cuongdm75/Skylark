@@ -12,10 +12,12 @@ pub mod settings;
 pub mod signin;
 pub mod snapshot;
 pub mod update;
+pub mod watcher;
 
 pub use engine::{Command, EngineHandle, Event, Notify, Prefs, Transfer, spawn};
 pub use providers::{
-    Field, PROVIDERS, Provider, SignIn, available_providers, provider, provider_label,
+    Field, PROVIDERS, Provider, SignIn, available_providers, is_valid_oauth_credential, provider,
+    provider_label,
 };
 pub use rclone::{RcloneEndpoint, SharedRcloneEndpoint};
 pub use settings::{Account, KeepState, Settings};
