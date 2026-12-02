@@ -87,6 +87,13 @@ pub struct Account {
     /// password change or after 30 days for iCloud. DriveCraft does not
     /// sync the account until the user signs in again.
     pub needs_sign_in: bool,
+    /// Mount this account as a Windows virtual drive via `rclone union`
+    /// (combining physical `local_dir` for offline pinned folders + cloud
+    /// remote for online-only streaming). Requires WinFsp on Windows.
+    pub mount_enabled: bool,
+    /// Preferred Windows drive letter (`D..=Z`), or `None` to auto-assign
+    /// the highest free letter (`Z:` down to `D:`).
+    pub mount_letter: Option<char>,
 }
 
 impl Default for Account {
@@ -106,6 +113,8 @@ impl Default for Account {
             blocked_files: BTreeSet::new(),
             skipped_files: BTreeSet::new(),
             needs_sign_in: false,
+            mount_enabled: true,
+            mount_letter: None,
         }
     }
 }

@@ -865,6 +865,11 @@ impl Workspace {
                 let id_reauth2 = account.id.clone();
                 let prov_reauth2 = account.provider.clone();
                 let local_dir = account.local_dir.clone();
+                let id_mount_toggle = account.id.clone();
+                let mount_enabled = account.mount_enabled;
+                let mount_letter = account.mount_letter;
+                let winfsp_installed = store.winfsp_installed;
+                let mount_info = store.mounts.get(&account.id).cloned();
 
                 let mut info_card = Card::new()
                     .title(t!("cloud.account").into_owned())
@@ -914,6 +919,185 @@ impl Workspace {
                             )
                             .child(ProgressBar::new(Some(frac)).storage(true)),
                     );
+                }
+
+                let mut mount_card = Card::new()
+                    .title(t!("cloud.mount_title").into_owned())
+                    .icon(Icon::Drive)
+                    .child(
+                        div()
+                            .p(theme::s_12())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme::s_12())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(theme::s_2())
+                                    .child(
+                                        div()
+                                            .text_size(theme::fs_13())
+                                            .font_weight(theme::FW_STRONG)
+                                            .text_color(theme::text())
+                                            .child(t!("cloud.mount_enable").into_owned()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::fs_12())
+                                            .text_color(theme::text_muted())
+                                            .child(t!("cloud.mount_enable_desc").into_owned()),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("acc-mount-toggle", mount_enabled).on_toggle(
+                                    move |next, _, cx| {
+                                        if let Some(s) = CloudStore::global(cx) {
+                                            s.read(cx).set_mount(
+                                                id_mount_toggle.clone(),
+                                                next,
+                                                mount_letter,
+                                            );
+                                        }
+                                    },
+                                ),
+                            ),
+                    );
+
+                if !winfsp_installed {
+                    mount_card = mount_card.child(
+                        div()
+                            .px(theme::s_12())
+                            .pb(theme::s_12())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme::s_12())
+                            .child(
+                                div()
+                                    .text_size(theme::fs_12())
+                                    .text_color(theme::diff_changed())
+                                    .child(t!("cloud.mount_winfsp_missing").into_owned()),
+                            )
+                            .child(
+                                Button::new(
+                                    "acc-install-winfsp",
+                                    t!("cloud.mount_install_winfsp").into_owned(),
+                                )
+                                .icon(Icon::Globe)
+                                .on_click(|_, _, _| {
+                                    crate::cloud_store::open_web_url(drivecraft_core::WINFSP_URL);
+                                }),
+                            ),
+                    );
+                } else {
+                    // Drive letter selector: Auto + currently mounted letter + free letters (Z..=D)
+                    let mut choices: Vec<Option<char>> = vec![None];
+                    let current_letter = mount_info
+                        .as_ref()
+                        .and_then(|m| m.letter)
+                        .or(mount_letter);
+                    if let Some(c) = current_letter {
+                        choices.push(Some(c));
+                    }
+                    for c in drivecraft_core::free_drive_letters() {
+                        if !choices.contains(&Some(c)) {
+                            choices.push(Some(c));
+                        }
+                    }
+
+                    let mut letter_row = div()
+                        .px(theme::s_12())
+                        .pb(theme::s_12())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(theme::s_6())
+                        .child(
+                            div()
+                                .text_size(theme::fs_12())
+                                .text_color(theme::text_muted())
+                                .mr(theme::s_4())
+                                .child(t!("cloud.mount_letter").into_owned()),
+                        );
+
+                    for choice in choices.into_iter().take(12) {
+                        let id_letter = account.id.clone();
+                        let selected = mount_letter == choice;
+                        let label = match choice {
+                            None => t!("cloud.mount_auto").into_owned(),
+                            Some(c) => format!("{c}:"),
+                        };
+                        let btn_id = match choice {
+                            None => "acc-mount-letter-auto".to_string(),
+                            Some(c) => format!("acc-mount-letter-{c}"),
+                        };
+                        letter_row = letter_row.child(
+                            Button::new(SharedString::from(btn_id), label)
+                                .variant(if selected {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Standard
+                                })
+                                .on_click(move |_, _, cx| {
+                                    if let Some(s) = CloudStore::global(cx) {
+                                        s.read(cx).set_mount(id_letter.clone(), true, choice);
+                                    }
+                                }),
+                        );
+                    }
+                    mount_card = mount_card.child(letter_row);
+
+                    if let Some(info) = mount_info {
+                        if info.mounted
+                            && let Some(letter) = info.letter
+                        {
+                            let drive_path = std::path::PathBuf::from(format!("{letter}:\\"));
+                            let drive_label = format!("{} ({letter}:)", info.volume_name);
+                            mount_card = mount_card.child(
+                                div()
+                                    .px(theme::s_12())
+                                    .pb(theme::s_12())
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(theme::s_12())
+                                    .child(
+                                        div()
+                                            .text_size(theme::fs_12())
+                                            .font_weight(theme::FW_STRONG)
+                                            .text_color(theme::synced())
+                                            .child(drive_label),
+                                    )
+                                    .child(
+                                        Button::new(
+                                            "acc-open-mount",
+                                            t!("cloud.mount_open_drive").into_owned(),
+                                        )
+                                        .icon(Icon::Drive)
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                this.open_path_in_active_tab(
+                                                    drive_path.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                    ),
+                            );
+                        } else if let Some(err) = info.error {
+                            mount_card = mount_card.child(
+                                div()
+                                    .px(theme::s_12())
+                                    .pb(theme::s_12())
+                                    .text_size(theme::fs_12())
+                                    .text_color(theme::danger())
+                                    .child(err),
+                            );
+                        }
+                    }
                 }
 
                 let actions_card = Card::new()
@@ -970,7 +1154,7 @@ impl Workspace {
                             ),
                     );
 
-                col.child(info_card).child(actions_card)
+                col.child(info_card).child(mount_card).child(actions_card)
             }
         }
     }

@@ -4,14 +4,14 @@
 //! (and its shared `rclone rcd` daemon), and drains `drivecraft_core::Event` messages only when
 //! the engine fires its wakeup callback.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use drivecraft_core::{
-    Account, ChangeKind, Command, EngineHandle, Event, FileChange, KeepState, Prefs, Settings,
-    SharedRcloneEndpoint, SignInStep, Transfer,
+    Account, ChangeKind, Command, EngineHandle, Event, FileChange, KeepState, MountInfo, Prefs,
+    Settings, SharedRcloneEndpoint, SignInStep, Transfer,
 };
 use gpui::{App, AppContext as _, Context, Entity, Global, Task};
 
@@ -153,6 +153,10 @@ pub(crate) struct CloudStore {
     pub(crate) last_sign_in_error: Option<String>,
     /// Account id most recently added by a completed sign-in.
     pub(crate) last_added_account: Option<String>,
+    /// True when WinFsp is detected on Windows for `rclone mount`.
+    pub(crate) winfsp_installed: bool,
+    /// Active / configured virtual drive mount info per account id.
+    pub(crate) mounts: BTreeMap<String, MountInfo>,
 }
 
 impl CloudStore {
@@ -206,6 +210,8 @@ impl CloudStore {
                 prefer_local: HashSet::new(),
                 last_sign_in_error: None,
                 last_added_account: None,
+                winfsp_installed: drivecraft_core::is_winfsp_installed(),
+                mounts: BTreeMap::new(),
             };
             // Drain any initial events emitted before the async task started.
             store.drain_events(cx);
@@ -223,6 +229,24 @@ impl CloudStore {
     /// Returns the shared `rclone rcd` endpoint handle for `arke-remote`.
     pub(crate) fn rclone_endpoint(&self) -> Option<SharedRcloneEndpoint> {
         self.engine.as_ref().map(EngineHandle::rclone_endpoint)
+    }
+
+    /// Returns the mounted virtual drive root path (e.g. `Z:\`) for an account, if mounted.
+    pub(crate) fn mount_root(&self, id: &str) -> Option<PathBuf> {
+        self.mounts
+            .get(id)
+            .filter(|m| m.mounted)
+            .and_then(|m| m.letter)
+            .map(|c| PathBuf::from(format!("{c}:\\")))
+    }
+
+    /// Updates virtual drive mount settings for an account.
+    pub(crate) fn set_mount(&self, account: String, enabled: bool, letter: Option<char>) {
+        self.send(Command::SetMount {
+            account,
+            enabled,
+            letter,
+        });
     }
 
     /// Registers a callback invoked when cloud files change so `arke-remote` can evict its cache.
@@ -603,6 +627,13 @@ impl CloudStore {
                 self.last_sign_in_error = Some(text.clone());
                 self.push_entry(CloudEntryKind::Error, account, text, None);
             }
+            Event::MountStatus {
+                winfsp_installed,
+                mounts,
+            } => {
+                self.winfsp_installed = winfsp_installed;
+                self.mounts = mounts;
+            }
         }
     }
 
@@ -829,6 +860,8 @@ mod tests {
             needs_resync: false,
             awaiting_selection: false,
             needs_sign_in: false,
+            mount_enabled: true,
+            mount_letter: None,
         };
 
         assert_eq!(

@@ -266,6 +266,8 @@ pub(super) enum SidebarAction {
     BrowseCloudOnline(String),
     /// Opens the account's local synced folder in the active tab.
     OpenCloudLocal(String),
+    /// Opens the account's mounted Windows virtual drive (`Z:\`) in the active tab.
+    OpenCloudMount(String),
     /// Triggers per-account sync (`Command::SyncAccount`).
     SyncCloudAccount(String),
 }
@@ -342,6 +344,7 @@ const fn menu_glyph(action: &SidebarAction) -> Option<Icon> {
         A::OpenCloudAccount(_) => Icon::Settings,
         A::BrowseCloudOnline(_) => Icon::Globe,
         A::OpenCloudLocal(_) => Icon::Folder,
+        A::OpenCloudMount(_) => Icon::Drive,
         A::SyncCloudAccount(_) => Icon::Refresh,
     })
 }
@@ -421,6 +424,7 @@ const fn menu_group(action: &SidebarAction) -> u8 {
         | A::OpenCloudAccount(_)
         | A::BrowseCloudOnline(_)
         | A::OpenCloudLocal(_)
+        | A::OpenCloudMount(_)
         | A::SyncCloudAccount(_) => 2,
         A::ShelfToHere { .. } => 9,
         A::ShelfClear | A::ShelfRemove(_) => 10,
@@ -3059,6 +3063,7 @@ impl Workspace {
                     store.account_status(&a.id),
                     store.storage.get(&a.id).copied(),
                     store.prefers_local(&a.id),
+                    store.mounts.get(&a.id).filter(|m| m.mounted).and_then(|m| m.letter),
                 )
             })
             .collect();
@@ -3096,9 +3101,14 @@ impl Workspace {
             return;
         }
 
-        for (id, name, local_dir, status, storage, prefer_local) in accounts {
+        for (id, name, local_dir, status, storage, prefer_local, mounted_letter) in accounts {
             let online_url = CloudStore::cloud_url(&id, "");
-            let active = current.is_some_and(|c| c == online_url || c == local_dir);
+            let mount_root = mounted_letter.map(|c| PathBuf::from(format!("{c}:\\")));
+            let active = current.is_some_and(|c| {
+                c == online_url
+                    || c == local_dir
+                    || mount_root.as_deref().is_some_and(|m| c == m)
+            });
             let (icon, status_color) = match status {
                 CloudStatus::Syncing { .. } => (Icon::CloudSyncing, theme::syncing()),
                 CloudStatus::Error(_) | CloudStatus::SignIn => (Icon::CloudError, theme::danger()),
@@ -3132,7 +3142,7 @@ impl Workspace {
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        let items = vec![
+                        let mut items = vec![
                             row(
                                 t!("cloud.browse_online"),
                                 SidebarAction::BrowseCloudOnline(id_menu.clone()),
@@ -3141,15 +3151,24 @@ impl Workspace {
                                 t!("cloud.open_local"),
                                 SidebarAction::OpenCloudLocal(id_menu.clone()),
                             ),
-                            row(
-                                t!("cloud.manage_account"),
-                                SidebarAction::OpenCloudAccount(id_menu.clone()),
-                            ),
-                            row(
-                                t!("cloud.sync_now"),
-                                SidebarAction::SyncCloudAccount(id_menu.clone()),
-                            ),
                         ];
+                        if let Some(letter) = mounted_letter {
+                            items.push((
+                                SharedString::from(format!(
+                                    "{} ({letter}:)",
+                                    t!("cloud.mount_open_drive")
+                                )),
+                                SidebarAction::OpenCloudMount(id_menu.clone()),
+                            ));
+                        }
+                        items.push(row(
+                            t!("cloud.manage_account"),
+                            SidebarAction::OpenCloudAccount(id_menu.clone()),
+                        ));
+                        items.push(row(
+                            t!("cloud.sync_now"),
+                            SidebarAction::SyncCloudAccount(id_menu.clone()),
+                        ));
                         this.open_sidebar_menu(event.position, items, cx);
                     }),
                 )
@@ -3176,7 +3195,10 @@ impl Workspace {
                                         .text_size(theme::fs_13())
                                         .text_color(theme::text())
                                         .truncate()
-                                        .child(name),
+                                        .child(match mounted_letter {
+                                            Some(c) => format!("{name} ({c}:)"),
+                                            None => name,
+                                        }),
                                 ),
                         )
                         .child(
@@ -4592,6 +4614,16 @@ impl Workspace {
                     self.clear_pages_here();
                     let view = self.active_view().clone();
                     view.update(cx, |e, cx| e.navigate(dir, arke_core::NavKind::New, cx));
+                    self.focus_active(window, cx);
+                }
+            }
+            SidebarAction::OpenCloudMount(id) => {
+                let root = crate::cloud_store::CloudStore::global(cx)
+                    .and_then(|s| s.read(cx).mount_root(&id));
+                if let Some(root) = root {
+                    self.clear_pages_here();
+                    let view = self.active_view().clone();
+                    view.update(cx, |e, cx| e.navigate(root, arke_core::NavKind::New, cx));
                     self.focus_active(window, cx);
                 }
             }

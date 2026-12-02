@@ -11910,3 +11910,67 @@ cloud.google_open_console:
   es: Abrir Google Cloud Console
   pt-BR: Abrir Google Cloud Console
   ja: Google Cloud Console を開く
+cloud.mount_title:
+  en: Virtual drive (Windows)
+  zh-TW: 虛擬磁碟機 (Windows)
+  zh-CN: 虚拟驱动器 (Windows)
+  de: Virtuelles Laufwerk (Windows)
+  es: Unidad virtual (Windows)
+  pt-BR: Unidade virtual (Windows)
+  ja: 仮想ドライブ (Windows)
+cloud.mount_enable:
+  en: Mount as Windows virtual drive
+  zh-TW: 掛載為 Windows 虛擬磁碟機
+  zh-CN: 挂载为 Windows 虚拟驱动器
+  de: Als virtuelles Windows-Laufwerk einbinden
+  es: Montar como unidad virtual de Windows
+  pt-BR: Montar como unidade virtual do Windows
+  ja: Windows 仮想ドライブとしてマウント
+cloud.mount_enable_desc:
+  en: Pinned offline folders read directly from your physical drive (0 latency, works offline); online-only folders stream from the cloud.
+  zh-TW: 已釘選的離線資料夾直接從實體磁碟讀取（零延遲、離線可用）；僅在線上的資料夾則從雲端串流。
+  zh-CN: 已固定的离线文件夹直接从物理磁盘读取（零延迟、离线可用）；仅在线的文件夹从云端流式读取。
+  de: Angeheftete Offline-Ordner werden direkt von der Festplatte gelesen (0 Latenz, offline nutzbar); Online-Ordner werden aus der Cloud gestreamt.
+  es: Las carpetas sin conexión se leen directamente del disco físico (latencia 0, funciona sin conexión); las carpetas solo en línea se transmiten desde la nube.
+  pt-BR: Pastas offline fixadas são lidas direto do disco físico (latência 0, funciona offline); pastas somente online transmitem da nuvem.
+  ja: ピン留めされたオフラインフォルダーは物理ドライブから直接読み込み（遅延ゼロ・オフライン対応）、オンライン専用フォルダーはクラウドからストリーミングします。
+cloud.mount_letter:
+  en: Drive letter
+  zh-TW: 磁碟機代號
+  zh-CN: 驱动器号
+  de: Laufwerksbuchstabe
+  es: Letra de unidad
+  pt-BR: Letra da unidade
+  ja: ドライブ文字
+cloud.mount_auto:
+  en: Auto
+  zh-TW: 自動
+  zh-CN: 自动
+  de: Automatisch
+  es: Automática
+  pt-BR: Automática
+  ja: 自動
+cloud.mount_open_drive:
+  en: Open virtual drive
+  zh-TW: 開啟虛擬磁碟機
+  zh-CN: 打开虚拟驱动器
+  de: Virtuelles Laufwerk öffnen
+  es: Abrir unidad virtual
+  pt-BR: Abrir unidade virtual
+  ja: 仮想ドライブを開く
+cloud.mount_winfsp_missing:
+  en: WinFsp is required to mount Windows virtual drives. Install WinFsp once and toggle this switch again.
+  zh-TW: 掛載 Windows 虛擬磁碟機需要 WinFsp。請先安裝 WinFsp 後再重新切換此開關。
+  zh-CN: 挂载 Windows 虚拟驱动器需要 WinFsp。请安装 WinFsp 后再重新切换此开关。
+  de: Zum Einbinden virtueller Windows-Laufwerke ist WinFsp erforderlich. Installieren Sie WinFsp einmalig und schalten Sie den Schalter erneut um.
+  es: Se requiere WinFsp para montar unidades virtuales de Windows. Instala WinFsp una vez y vuelve a activar este interruptor.
+  pt-BR: O WinFsp é necessário para montar unidades virtuais no Windows. Instale o WinFsp uma vez e ative novamente esta opção.
+  ja: Windows 仮想ドライブのマウントには WinFsp が必要です。WinFsp をインストールしてから再度スイッチを切り替えてください。
+cloud.mount_install_winfsp:
+  en: Download WinFsp
+  zh-TW: 下載 WinFsp
+  zh-CN: 下载 WinFsp
+  de: WinFsp herunterladen
+  es: Descargar WinFsp
+  pt-BR: Baixar WinFsp
+  ja: WinFsp をダウンロード

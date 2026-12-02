@@ -4,7 +4,7 @@
 //! Each account syncs on its own, but only one sync runs at a time: the
 //! accounts take turns.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -18,6 +18,10 @@ use anyhow::{Context, Result, bail};
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 
+use crate::mount::{
+    MountInfo, free_drive_letters, is_valid_drive_letter, is_winfsp_installed, mount_union,
+    pick_drive_letter, sanitize_volume_name, unmount_union,
+};
 use crate::nextcloud::Login;
 use crate::providers::{SignIn, is_valid_oauth_credential, provider_label, provider_of_remote};
 use crate::rclone::{
@@ -114,6 +118,13 @@ pub enum Command {
     SignInAnswer(String),
     /// Stops a sign-in that waits for an answer, or a Login Flow sign-in.
     CancelSignIn,
+    /// Configures the Windows virtual drive mount (`rclone union` combining
+    /// physical `local_dir` + cloud remote) for an account.
+    SetMount {
+        account: String,
+        enabled: bool,
+        letter: Option<char>,
+    },
     Shutdown,
     #[doc(hidden)]
     BrowserSignInResult(Result<(), String>),
@@ -205,6 +216,11 @@ pub enum Event {
     },
     /// A newer release of DriveCraft exists (`update::check`).
     UpdateAvailable(crate::update::Update),
+    /// Current Windows virtual drive mount states for all accounts.
+    MountStatus {
+        winfsp_installed: bool,
+        mounts: BTreeMap<String, MountInfo>,
+    },
 }
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -396,6 +412,19 @@ struct Engine {
     /// OS-native watcher for instant debounced sync on local changes.
     watcher: Option<LocalWatcher>,
     debounce: DebounceState,
+    /// True when WinFsp is detected on Windows (required for `rclone mount`).
+    winfsp_installed: bool,
+    /// Active virtual drive mounts keyed by account id.
+    active_mounts: HashMap<String, ActiveMount>,
+    /// Most recent mount error per account id.
+    mount_errors: HashMap<String, String>,
+}
+
+struct ActiveMount {
+    letter: char,
+    mount_point: String,
+    local_dir: PathBuf,
+    volume_name: String,
 }
 
 /// The time between two update checks.
@@ -500,6 +529,9 @@ impl Engine {
             last_update_check: None,
             watcher: LocalWatcher::new(),
             debounce: DebounceState::default(),
+            winfsp_installed: is_winfsp_installed(),
+            active_mounts: HashMap::new(),
+            mount_errors: HashMap::new(),
         })
     }
 
@@ -534,6 +566,7 @@ impl Engine {
         self.refresh_about_all();
         self.check_all_local_folders();
         self.sync_watches();
+        self.reconcile_mounts();
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
@@ -635,6 +668,21 @@ impl Engine {
                     a.awaiting_selection = false;
                     self.save();
                     self.mark_due(&id);
+                }
+            }
+            Command::SetMount {
+                account,
+                enabled,
+                letter,
+            } => {
+                let letter = letter
+                    .map(|c| c.to_ascii_uppercase())
+                    .filter(|c| is_valid_drive_letter(*c));
+                if let Some(a) = self.settings.account_mut(&account) {
+                    a.mount_enabled = enabled;
+                    a.mount_letter = letter;
+                    self.mount_errors.remove(&account);
+                    self.save();
                 }
             }
             Command::Shutdown => {}
@@ -1714,6 +1762,7 @@ impl Engine {
     /// while no sync runs.
     fn restart_rclone(&mut self) {
         self.restart_rclone = false;
+        self.active_mounts.clear();
         *self.endpoint.write() = None;
         self.rc.stop();
         match Rclone::start(
@@ -1730,6 +1779,7 @@ impl Engine {
                 for r in self.runtimes.values_mut() {
                     r.last_sync = None;
                 }
+                self.reconcile_mounts();
             }
             Err(e) => self.emit.send(Event::Fatal(format!("{e:#}"))),
         }
@@ -2446,11 +2496,116 @@ impl Engine {
         }
     }
 
+    fn reconcile_mounts(&mut self) {
+        self.winfsp_installed = is_winfsp_installed();
+
+        // 1. Unmount accounts that were removed, disabled, expired, or whose
+        //    drive letter / local_dir / volume label changed.
+        let to_unmount: Vec<String> = self
+            .active_mounts
+            .iter()
+            .filter_map(|(id, active)| {
+                let keep = self.settings.account(id).is_some_and(|a| {
+                    a.mount_enabled
+                        && !a.needs_sign_in
+                        && self.winfsp_installed
+                        && a.local_dir == active.local_dir
+                        && sanitize_volume_name(&a.name) == active.volume_name
+                        && a.mount_letter
+                            .is_none_or(|pref| pref.to_ascii_uppercase() == active.letter)
+                });
+                (!keep).then(|| id.clone())
+            })
+            .collect();
+
+        for id in to_unmount {
+            if let Some(active) = self.active_mounts.remove(&id) {
+                unmount_union(&self.rc, &id, &active.mount_point);
+            }
+        }
+
+        // Prune errors for removed or disabled accounts.
+        self.mount_errors.retain(|id, _| {
+            self.settings
+                .account(id)
+                .is_some_and(|a| a.mount_enabled && !a.needs_sign_in)
+        });
+
+        // 2. Mount enabled accounts when WinFsp is available.
+        if self.winfsp_installed {
+            let mut reserved: HashSet<char> =
+                self.active_mounts.values().map(|m| m.letter).collect();
+            let accounts = self.settings.accounts.clone();
+            for a in &accounts {
+                if !a.mount_enabled || a.needs_sign_in || self.active_mounts.contains_key(&a.id) {
+                    continue;
+                }
+                let free = free_drive_letters();
+                let Some(letter) = pick_drive_letter(a.mount_letter, &reserved, &free) else {
+                    self.mount_errors
+                        .insert(a.id.clone(), "No free Windows drive letters (D:-Z:).".into());
+                    continue;
+                };
+                match mount_union(&self.rc, a, letter) {
+                    Ok(mount_point) => {
+                        let volume_name = sanitize_volume_name(&a.name);
+                        reserved.insert(letter);
+                        self.mount_errors.remove(&a.id);
+                        self.active_mounts.insert(
+                            a.id.clone(),
+                            ActiveMount {
+                                letter,
+                                mount_point: mount_point.clone(),
+                                local_dir: a.local_dir.clone(),
+                                volume_name: volume_name.clone(),
+                            },
+                        );
+                        self.log(
+                            Some(&a.id),
+                            format!("Mounted virtual drive {volume_name} ({mount_point})."),
+                        );
+                    }
+                    Err(e) => {
+                        self.mount_errors.insert(a.id.clone(), format!("{e:#}"));
+                    }
+                }
+            }
+        }
+
+        // 3. Publish live mount status snapshot to UI.
+        let mut mounts = BTreeMap::new();
+        for a in &self.settings.accounts {
+            let info = if let Some(active) = self.active_mounts.get(&a.id) {
+                MountInfo {
+                    letter: Some(active.letter),
+                    mount_point: Some(active.mount_point.clone()),
+                    volume_name: active.volume_name.clone(),
+                    mounted: true,
+                    error: None,
+                }
+            } else {
+                MountInfo {
+                    letter: a.mount_letter,
+                    mount_point: None,
+                    volume_name: sanitize_volume_name(&a.name),
+                    mounted: false,
+                    error: self.mount_errors.get(&a.id).cloned(),
+                }
+            };
+            mounts.insert(a.id.clone(), info);
+        }
+        self.emit.send(Event::MountStatus {
+            winfsp_installed: self.winfsp_installed,
+            mounts,
+        });
+    }
+
     fn save(&mut self) {
         if let Err(e) = self.settings.save() {
             self.error(None, format!("Cannot save the settings: {e:#}"));
         }
         self.sync_watches();
+        self.reconcile_mounts();
         self.emit.send(Event::Settings(self.settings.clone()));
     }
 

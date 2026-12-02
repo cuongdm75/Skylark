@@ -4,6 +4,7 @@
 pub mod engine;
 pub mod flatpak;
 pub mod icloud;
+pub mod mount;
 pub mod nextcloud;
 pub mod other_clients;
 pub mod providers;
@@ -15,6 +16,10 @@ pub mod update;
 pub mod watcher;
 
 pub use engine::{Command, EngineHandle, Event, Notify, Prefs, Transfer, spawn};
+pub use mount::{
+    MountInfo, WINFSP_URL, free_drive_letters, is_valid_drive_letter, is_winfsp_installed,
+    sanitize_volume_name,
+};
 pub use providers::{
     Field, PROVIDERS, Provider, SignIn, available_providers, is_valid_oauth_credential, provider,
     provider_label,
