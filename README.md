@@ -59,15 +59,14 @@ DriveCraft does not write a new sync engine. It puts a simple app on top of rclo
 
 | Platform | Download | Run |
 |----------|----------|-----|
-| **Windows x64** | [DriveCraft-windows-x64-setup.7z](../../releases) | Run installer → launch DriveCraft |
+| **Windows x64** | [DriveCraft-0.12.0-x64.msi](../../releases) | Run `.msi` installer → launch DriveCraft |
 | **Linux x64** | [DriveCraft-Linux-x64.run](../../releases) | `chmod +x` → run installer |
 | **macOS Apple Silicon** | [DriveCraft-macOS-arm64.dmg](../../releases) | Open DMG → drag to Applications |
 
 DriveCraft needs macOS 11 or later. DriveCraft is signed with an Apple Developer ID and notarized by Apple, so it
 opens like any other application.
 
-The Windows installer installs DriveCraft for your user, without administrator rights, and adds it to the
-Start menu. Pick `arm64` if your computer has an Arm processor.
+The Windows `.msi` installer installs DriveCraft per-user without administrator rights (`%LocalAppData%\Programs\DriveCraft`) and adds it to the Start menu. Virtual drive mounting on Windows uses the [WinFsp](https://winfsp.dev) runtime (optional; folder sync works without it). Pick `arm64` if your computer has an Arm processor.
 
 The app has no signature yet, so on the first start Windows can show
 "Windows protected your PC". Click **More info**, then **Run anyway**.
@@ -255,6 +254,8 @@ Nothing. DriveCraft is open source, under the MIT or Apache 2.0 license.
 
 DriveCraft is available under the MIT license or the Apache License 2.0, at your choice (`LICENSE-MIT`, `LICENSE-APACHE`).
 `ATTRIBUTION.md` lists the parts that come from other projects, with their licenses.
+
+Virtual drive mounting on Windows integrates with [WinFsp - Windows File System Proxy](https://github.com/winfsp/winfsp), Copyright (C) Bill Zissimopoulos (used via `rclone cmount` under WinFsp's FLOSS Special Exception). See [`docs/winfsp-assessment.md`](docs/winfsp-assessment.md) for the WinFsp architecture assessment and packaging details.
 
 ## Files
 

@@ -20,7 +20,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 
 use drivecraft_core::{
-    Account, ChangeKind, Command, EngineHandle, Event, FileChange, Settings, SignInStep, Transfer,
+    Account, ChangeKind, Command, EngineHandle, Event, FileChange, MountSupport, Settings,
+    SignInStep, Transfer,
 };
 use eframe::egui::{self, ViewportCommand};
 
@@ -28,13 +29,20 @@ use crate::tray::{Tray, TrayAction, TrayState};
 
 fn main() -> eframe::Result {
     let dir = Settings::dir();
-    let (guard, show_request) = match instance::start(&dir) {
-        Ok(instance::Start::First(guard, request)) => (Some(guard), Some(request)),
+    if std::env::args().any(|a| a == "--quit") {
+        if let Err(e) = instance::request_quit(&dir) {
+            eprintln!("Cannot signal DriveCraft to quit: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    let (guard, show_request, quit_request) = match instance::start(&dir) {
+        Ok(instance::Start::First(guard, show, quit)) => (Some(guard), Some(show), Some(quit)),
         // The running DriveCraft shows its window.
         Ok(instance::Start::Other) => return Ok(()),
         Err(e) => {
             eprintln!("Cannot check for a running DriveCraft: {e}");
-            (None, None)
+            (None, None, None)
         }
     };
     let gpu = gpu::choose(&dir);
@@ -65,7 +73,15 @@ fn main() -> eframe::Result {
     let result = eframe::run_native(
         "DriveCraft",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, show_request, gpu, autostart)))),
+        Box::new(move |cc| {
+            Ok(Box::new(App::new(
+                cc,
+                show_request,
+                quit_request,
+                gpu,
+                autostart,
+            )))
+        }),
     );
     // Without a GPU device, eframe returns an error. gpu.txt has no
     // confirmation, so a new start takes the next backend. It needs the lock.
@@ -220,6 +236,15 @@ struct PasswordForm {
     code: String,
 }
 
+/// The form for a provider that requires custom OAuth credentials (e.g. Google Drive).
+struct OAuthForm {
+    provider: String,
+    client_id: String,
+    client_secret: String,
+    show_secret: bool,
+    paste_error: Option<String>,
+}
+
 /// The state of the sign-out dialog.
 struct SignOut {
     account: String,
@@ -234,6 +259,84 @@ struct Syncing {
     fraction: Option<f32>,
     /// The files that transfer now.
     current: Vec<Transfer>,
+}
+
+/// Live mount state of one account.
+#[derive(Clone, Default)]
+struct MountStatus {
+    mounted: bool,
+    mount_point: Option<String>,
+    error: Option<String>,
+    busy: bool,
+}
+
+/// How the user chooses to mount an account locally.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MountTargetMode {
+    DriveLetter,
+    LocalFolder,
+}
+
+/// Editable mount target in the Account tab.
+#[derive(Clone)]
+struct MountDraft {
+    mode: MountTargetMode,
+    /// `"*"` for Auto, or a drive letter like `"Z:"`.
+    drive_letter: String,
+    /// A physical local folder path (empty or non-existent leaf under existing parent).
+    folder_path: String,
+}
+
+impl MountDraft {
+    fn from_account(account: &Account) -> Self {
+        if let Some(mp) = account.mount_point.as_deref() {
+            let trimmed = mp.trim();
+            if trimmed == "*" || drivecraft_core::is_drive_letter(trimmed) {
+                return Self {
+                    mode: MountTargetMode::DriveLetter,
+                    drive_letter: trimmed.to_string(),
+                    folder_path: String::new(),
+                };
+            }
+            if !trimmed.is_empty() {
+                return Self {
+                    mode: MountTargetMode::LocalFolder,
+                    drive_letter: "*".to_string(),
+                    folder_path: trimmed.to_string(),
+                };
+            }
+        }
+        Self {
+            mode: if cfg!(windows) {
+                MountTargetMode::DriveLetter
+            } else {
+                MountTargetMode::LocalFolder
+            },
+            drive_letter: "*".to_string(),
+            folder_path: String::new(),
+        }
+    }
+
+    fn target(&self) -> Option<String> {
+        match self.mode {
+            MountTargetMode::DriveLetter => {
+                let d = self.drive_letter.trim();
+                if d.is_empty() {
+                    Some("*".to_string())
+                } else {
+                    Some(d.to_string())
+                }
+            }
+            MountTargetMode::LocalFolder => {
+                let p = self.folder_path.trim();
+                if p.is_empty() {
+                    None
+                } else {
+                    Some(p.to_string())
+                }
+            }
+        }
+    }
 }
 
 struct App {
@@ -263,6 +366,8 @@ struct App {
     sign_in: SignInStep,
     /// The password form, while it is open.
     password_form: Option<PasswordForm>,
+    /// The custom OAuth credentials form (Google Drive), while it is open.
+    oauth_form: Option<OAuthForm>,
     /// The answer to `SignInStep::Question`, while the user types it.
     sign_in_answer: String,
     /// A newer release, until the user selects "Not now".
@@ -281,6 +386,15 @@ struct App {
     syncing: Option<Syncing>,
     activity: VecDeque<Entry>,
 
+    /// Virtual drive mount support (WinFsp on Windows, FUSE on Unix).
+    mount_support: Option<MountSupport>,
+    /// Per-account live mount status, by id.
+    mounts: HashMap<String, MountStatus>,
+    /// Per-account mount target draft in the Account tab, by id.
+    mount_drafts: HashMap<String, MountDraft>,
+    /// Optional physical local folder chosen before signing in to a new account.
+    add_local_dir: Option<PathBuf>,
+
     // The forms.
     form_interval: u64,
     /// The account name in the Account tab, while the user edits it.
@@ -293,6 +407,8 @@ struct App {
 
     /// The requests of later starts to show the window. None in tests.
     show_request: Option<instance::ShowRequest>,
+    /// Requests from `--quit` to exit cleanly. None in tests.
+    quit_request: Option<instance::QuitRequest>,
     /// The GPU backend of this run, until the window works with it.
     gpu: Option<gpu::Probe>,
     /// The frames since the window opened last.
@@ -310,6 +426,7 @@ impl App {
     fn new(
         cc: &eframe::CreationContext<'_>,
         show_request: Option<instance::ShowRequest>,
+        quit_request: Option<instance::QuitRequest>,
         gpu: Option<gpu::Probe>,
         autostart: bool,
     ) -> Self {
@@ -347,12 +464,13 @@ impl App {
         let mut app = App::from_parts(engine, tray, tray_rx, appearance);
         app.window_visible = !hidden;
         app.show_request = show_request;
+        app.quit_request = quit_request;
         app.gpu = gpu;
         app.gpu_name = cc
             .wgpu_render_state
             .as_ref()
             .map(|s| gpu::display_name(s.adapter.get_info().backend));
-        app.manage_autostart = true;
+        app.manage_autostart = !Settings::has_custom_dir();
         app
     }
 
@@ -380,6 +498,7 @@ impl App {
             settings: None,
             sign_in: SignInStep::Idle,
             password_form: None,
+            oauth_form: None,
             sign_in_answer: String::new(),
             update: None,
             trees: HashMap::new(),
@@ -390,11 +509,16 @@ impl App {
             last_sync: HashMap::new(),
             syncing: None,
             activity: VecDeque::new(),
+            mount_support: None,
+            mounts: HashMap::new(),
+            mount_drafts: HashMap::new(),
+            add_local_dir: None,
             form_interval: 10,
             form_name: None,
             sign_out: None,
             add_field: None,
             show_request: None,
+            quit_request: None,
             gpu: None,
             gpu_frames: 0,
             started: std::time::Instant::now(),
@@ -424,6 +548,37 @@ impl App {
 
     fn account(&self, id: &str) -> Option<&Account> {
         self.accounts().iter().find(|a| a.id == id)
+    }
+
+    fn mount_available(&self) -> bool {
+        self.mount_support.as_ref().is_some_and(|s| s.available)
+    }
+
+    fn mount_status(&self, id: &str) -> Option<&MountStatus> {
+        self.mounts.get(id)
+    }
+
+    fn mount_draft_mut(&mut self, account: &Account) -> &mut MountDraft {
+        self.mount_drafts
+            .entry(account.id.clone())
+            .or_insert_with(|| MountDraft::from_account(account))
+    }
+
+    fn start_mount(&mut self, account: &str, mount_point: String) {
+        let entry = self.mounts.entry(account.to_string()).or_default();
+        entry.busy = true;
+        entry.error = None;
+        self.engine.send(Command::MountAccount {
+            account: account.to_string(),
+            mount_point,
+        });
+    }
+
+    fn start_unmount(&mut self, account: &str) {
+        let entry = self.mounts.entry(account.to_string()).or_default();
+        entry.busy = true;
+        entry.error = None;
+        self.engine.send(Command::UnmountAccount(account.to_string()));
     }
 
     /// The name of an account for the UI. A removed account shows its id.
@@ -572,6 +727,33 @@ impl App {
                 }
                 Event::Log { account, text } => self.add_activity(EntryKind::Info, account, text),
                 Event::UpdateAvailable(update) => self.update = Some(update),
+                Event::MountSupport(support) => self.mount_support = Some(support),
+                Event::MountState {
+                    account,
+                    mount_point,
+                    mounted,
+                    error,
+                } => {
+                    if let Some(err) = &error {
+                        self.add_activity(EntryKind::Error, Some(account.clone()), err.clone());
+                    } else if mounted {
+                        let place = mount_point.as_deref().unwrap_or("local drive");
+                        self.add_activity(
+                            EntryKind::Success,
+                            Some(account.clone()),
+                            format!("Mounted at {place}."),
+                        );
+                    }
+                    self.mounts.insert(
+                        account,
+                        MountStatus {
+                            mounted,
+                            mount_point,
+                            error,
+                            busy: false,
+                        },
+                    );
+                }
                 Event::Error { account, text } => {
                     self.add_activity(EntryKind::Error, account, text);
                 }
@@ -591,6 +773,8 @@ impl App {
         if let Some(a) = added {
             self.page = Page::Account(a.id.clone());
             self.account_tab = AccountTab::Folders;
+            self.add_local_dir = None;
+            self.oauth_form = None;
         }
         if first {
             self.form_interval = s.sync_interval_minutes;
@@ -602,6 +786,8 @@ impl App {
         self.no_storage.retain(|k| ids.contains(k));
         self.new_folders.retain(|k, _| ids.contains(k));
         self.errors.retain(|k, _| ids.contains(k));
+        self.mounts.retain(|k, _| ids.contains(k));
+        self.mount_drafts.retain(|k, _| ids.contains(k));
         if let Page::Account(id) = &self.page
             && !ids.contains(id)
         {
@@ -807,6 +993,14 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
         self.handle_tray(ctx);
+        if let Some(request) = &mut self.quit_request {
+            if request.take() {
+                self.quitting = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
         // A second start of DriveCraft asks this one to show its window.
         if let Some(request) = &mut self.show_request {
             if request.take() {
@@ -894,8 +1088,31 @@ pub fn file_manager_name() -> &'static str {
     }
 }
 
+/// True for a web URL that is safe to pass to the OS launcher (`explorer`,
+/// `open`, `xdg-open`): only `https://`, or `http://` on localhost/127.0.0.1,
+/// with no whitespace or control characters.
+fn is_safe_web_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if url.starts_with("https://") {
+        return url.len() > "https://".len();
+    }
+    for prefix in ["http://localhost", "http://127.0.0.1"] {
+        if let Some(rest) = url.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with('/') || rest.starts_with(':'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Opens a web page in the default browser.
 pub fn open_url(url: &str) {
+    if !is_safe_web_url(url) {
+        return;
+    }
     let program = if cfg!(target_os = "macos") {
         "open"
     } else if cfg!(windows) {
@@ -915,6 +1132,16 @@ pub fn open_in_file_manager(path: &Path) {
         "xdg-open"
     };
     let _ = std::process::Command::new(program).arg(path).spawn();
+}
+
+/// Opens a mounted drive letter (`Z:` -> `Z:\` on Windows) or mount folder in the file manager.
+pub fn open_mount_point(target: &str) {
+    let path = if cfg!(windows) && drivecraft_core::is_drive_letter(target) {
+        PathBuf::from(format!("{target}\\"))
+    } else {
+        PathBuf::from(target)
+    };
+    open_in_file_manager(&path);
 }
 
 pub fn human_bytes(n: u64) -> String {
@@ -1353,6 +1580,37 @@ mod preview {
                 code: String::new(),
             });
             shoot("add-account-mega", mega, dark);
+        }
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::is_safe_web_url;
+
+    #[test]
+    fn open_url_allows_only_safe_web_urls() {
+        for ok in [
+            "https://github.com/drivecraft-app/drivecraft/releases/latest",
+            "https://cloud.example.com/login/v2/flow/abc",
+            "http://localhost:8080/login",
+            "http://127.0.0.1:8080/login",
+            "http://localhost",
+        ] {
+            assert!(is_safe_web_url(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "https://",
+            "http://evil.example/login",
+            "http://localhost.evil.example/login",
+            "file:///etc/passwd",
+            r"C:\Windows\System32\calc.exe",
+            "ms-msdt:/id",
+            "https://github.com/x y",
+            "https://github.com/x\ny",
+        ] {
+            assert!(!is_safe_web_url(bad), "{bad}");
         }
     }
 }

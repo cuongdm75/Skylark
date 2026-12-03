@@ -83,6 +83,17 @@ pub struct Account {
     /// password change or after 30 days for iCloud. DriveCraft does not
     /// sync the account until the user signs in again.
     pub needs_sign_in: bool,
+    /// Optional mount point for virtual drive mounting: `"*"` (auto drive
+    /// letter on Windows), a drive letter such as `"Z:"`, or a physical
+    /// local folder path.
+    pub mount_point: Option<String>,
+    /// True when DriveCraft should mount this account automatically at start
+    /// (requires `mount_point` and a supported mount driver such as WinFsp).
+    #[serde(default, alias = "mount_enabled")]
+    pub auto_mount: bool,
+    /// rclone VFS cache mode for mounts (`"off"`, `"minimal"`, `"writes"`,
+    /// or `"full"`). Defaults to `"writes"`.
+    pub mount_vfs_cache: String,
 }
 
 impl Default for Account {
@@ -102,6 +113,9 @@ impl Default for Account {
             blocked_files: BTreeSet::new(),
             skipped_files: BTreeSet::new(),
             needs_sign_in: false,
+            mount_point: None,
+            auto_mount: false,
+            mount_vfs_cache: "writes".into(),
         }
     }
 }
@@ -166,10 +180,7 @@ fn check_local_dir_with(
     let real = resolve(dir);
     let real_home = resolve(home);
     if real.parent().is_none() || real == real_home {
-        bail!(
-            "Select a folder inside your home folder, not {}.",
-            dir.display()
-        );
+        bail!("Select a subfolder, not {}.", dir.display());
     }
     if real == resolve(&accounts_root(home)) {
         bail!(
@@ -212,7 +223,7 @@ fn check_local_dir_with(
 
 /// The real path, with symbolic links resolved, also if the end of the
 /// path does not exist yet.
-fn resolve(path: &Path) -> PathBuf {
+pub(crate) fn resolve(path: &Path) -> PathBuf {
     let mut existing = path.to_path_buf();
     let mut rest = Vec::new();
     while fs::symlink_metadata(&existing).is_err() {
@@ -271,7 +282,31 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 impl Settings {
+    pub const CONFIG_DIR_ENV: &str = "DRIVECRAFT_CONFIG_DIR";
+
     pub fn dir() -> PathBuf {
+        Self::dir_from_override(std::env::var_os(Self::CONFIG_DIR_ENV))
+    }
+
+    /// True when `DRIVECRAFT_CONFIG_DIR` overrides the default settings folder.
+    pub fn has_custom_dir() -> bool {
+        std::env::var_os(Self::CONFIG_DIR_ENV)
+            .is_some_and(|v| v.to_str().map_or(!v.is_empty(), |s| !s.trim().is_empty()))
+    }
+
+    fn dir_from_override(override_dir: Option<std::ffi::OsString>) -> PathBuf {
+        if let Some(dir) = override_dir {
+            match dir.to_str() {
+                Some(s) => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return PathBuf::from(trimmed);
+                    }
+                }
+                None if !dir.is_empty() => return PathBuf::from(dir),
+                None => {}
+            }
+        }
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("drivecraft")
@@ -327,6 +362,13 @@ impl Settings {
     fn parse(text: &str) -> Result<(Settings, Option<String>)> {
         let mut settings: Settings = toml::from_str(text)?;
         if !settings.accounts.is_empty() {
+            if cfg!(windows) {
+                for acc in &mut settings.accounts {
+                    if acc.auto_mount && acc.mount_point.is_none() {
+                        acc.mount_point = Some("*".to_string());
+                    }
+                }
+            }
             return Ok((settings, None));
         }
         let old: OneAccountSettings = toml::from_str(text)?;
@@ -367,6 +409,20 @@ impl Settings {
             .iter()
             .filter(|a| a.id != id)
             .map(|a| a.local_dir.clone())
+            .collect()
+    }
+
+    /// The local folders of all accounts.
+    pub fn all_account_dirs(&self) -> Vec<PathBuf> {
+        self.accounts.iter().map(|a| a.local_dir.clone()).collect()
+    }
+
+    /// The configured mount points of all accounts except `id`.
+    pub fn other_mount_points(&self, id: &str) -> Vec<String> {
+        self.accounts
+            .iter()
+            .filter(|a| a.id != id)
+            .filter_map(|a| a.mount_point.clone())
             .collect()
     }
 
@@ -586,11 +642,19 @@ fn escape_glob(s: &str) -> String {
 
 /// True when the path is a safe relative path inside the OneDrive root.
 pub fn is_safe_relative(path: &str) -> bool {
+    let has_drive_prefix =
+        path.len() >= 2 && path.as_bytes()[0].is_ascii_alphabetic() && path.as_bytes()[1] == b':';
     !path.is_empty()
         && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains('\0')
+        && !has_drive_prefix
         && path
             .split('/')
             .all(|c| !c.is_empty() && c != "." && c != "..")
+        && Path::new(path)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
 }
 
 #[cfg(test)]
@@ -902,5 +966,66 @@ mod tests {
         assert!(!is_safe_relative("Docs/../.."));
         assert!(!is_safe_relative("/abs"));
         assert!(!is_safe_relative(""));
+        assert!(!is_safe_relative(r"..\etc"));
+        assert!(!is_safe_relative(r"Docs\Work"));
+        assert!(!is_safe_relative(r"C:\Users\me"));
+        assert!(!is_safe_relative("C:/Users/me"));
+        assert!(!is_safe_relative("C:relative"));
+        assert!(!is_safe_relative(r"\\server\share"));
+        assert!(!is_safe_relative("Docs\0Work"));
+    }
+
+    #[test]
+    fn mount_settings_default_for_old_configs_and_round_trip() {
+        let legacy = "[[accounts]]\nid = \"onedrive\"\nname = \"OneDrive\"\nprovider = \"onedrive\"\n";
+        let (parsed, _) = Settings::parse(legacy).unwrap();
+        assert_eq!(parsed.accounts.len(), 1);
+        let a = &parsed.accounts[0];
+        assert_eq!(a.mount_point, None);
+        assert!(!a.auto_mount);
+        assert_eq!(a.mount_vfs_cache, "writes");
+
+        let mut updated = parsed;
+        updated.accounts[0].mount_point = Some("Z:".into());
+        updated.accounts[0].auto_mount = true;
+        updated.accounts[0].mount_vfs_cache = "full".into();
+        let toml = toml::to_string_pretty(&updated).unwrap();
+        let (again, _) = Settings::parse(&toml).unwrap();
+        assert_eq!(again.accounts[0].mount_point.as_deref(), Some("Z:"));
+        assert!(again.accounts[0].auto_mount);
+        assert_eq!(again.accounts[0].mount_vfs_cache, "full");
+    }
+
+    #[test]
+    fn legacy_mount_enabled_migrates_to_auto_mount() {
+        let legacy = "[[accounts]]\nid = \"onedrive\"\nname = \"OneDrive\"\n\
+                      provider = \"onedrive\"\nmount_enabled = true\n";
+        let (parsed, _) = Settings::parse(legacy).unwrap();
+        assert_eq!(parsed.accounts.len(), 1);
+        let a = &parsed.accounts[0];
+        assert!(a.auto_mount);
+        if cfg!(windows) {
+            assert_eq!(a.mount_point.as_deref(), Some("*"));
+        } else {
+            assert_eq!(a.mount_point, None);
+        }
+    }
+
+    #[test]
+    fn config_dir_override_uses_non_empty_value_and_falls_back_when_empty() {
+        let default_dir = Settings::dir_from_override(None);
+        assert!(default_dir.ends_with("drivecraft"));
+        assert_eq!(Settings::dir_from_override(Some("".into())), default_dir);
+        assert_eq!(Settings::dir_from_override(Some("   ".into())), default_dir);
+
+        let custom = std::env::temp_dir().join("drivecraft-custom-cfg");
+        assert_eq!(
+            Settings::dir_from_override(Some(custom.clone().into_os_string())),
+            custom
+        );
+        assert_eq!(
+            Settings::dir_from_override(Some(format!("  {}  ", custom.display()).into())),
+            custom
+        );
     }
 }

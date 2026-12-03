@@ -16,9 +16,71 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-/// The bundled rclone release. Update this to the latest release.
+/// The bundled rclone release. Update this together with `RCLONE_SHA256`.
 const RCLONE_VERSION: &str = "v1.76.0";
 const BASE_URL: &str = "https://downloads.rclone.org";
+
+/// Pinned SHA-256 checksums for `RCLONE_VERSION` from the PGP-signed official
+/// `SHA256SUMS` file, so the build does not rely solely on a checksum fetched
+/// from the same host as the archive.
+const RCLONE_SHA256: &[(&str, &str)] = &[
+    (
+        "freebsd-386",
+        "3bd27243a9a4c116961138b0399c00f81bb86b15dd643b0362608b679c8c731d",
+    ),
+    (
+        "freebsd-amd64",
+        "7458bfd24c51f705565d29b7e29598e9ef527b41d0944fa3142633dbd84d6ab1",
+    ),
+    (
+        "linux-386",
+        "ac5a696aff30c2806475d7c9ae6bbb4eeda47067e5add32448bf33db54552a09",
+    ),
+    (
+        "linux-amd64",
+        "b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7",
+    ),
+    (
+        "linux-arm64",
+        "ee169016675e23a69d77240565133ff7dbc9b33d16fa8f7053d4af39f1eaeb78",
+    ),
+    (
+        "netbsd-386",
+        "487a8996b13df4c1016d8275d7c4a4c6f9e199eb5a63ea734b24b68a5ba1c803",
+    ),
+    (
+        "netbsd-amd64",
+        "cd1f3def306101874c6cfe08f36db8ba64ddacd76735f77077897347de876b0f",
+    ),
+    (
+        "openbsd-386",
+        "1e76dde677544ecc3b879d667747a09450b0853fb93757dead454b5d7502a64b",
+    ),
+    (
+        "openbsd-amd64",
+        "2746209d29d33f1d68898e14aee10ed8d52054b3696df40c648afbb65e77e686",
+    ),
+    (
+        "osx-amd64",
+        "4f5835733d52b818340f97b1fc0348a70461534d123363a183ca2b660219595a",
+    ),
+    (
+        "osx-arm64",
+        "e72dc90b70f4947a7b72b61bde4a4fbba5777b2874fb448951ffdde67ebd0ab7",
+    ),
+    (
+        "windows-386",
+        "b9c8d062ff61e2addfc31c1981219d90f99e0012cba45b649f728082ad810d5c",
+    ),
+    (
+        "windows-amd64",
+        "8b4fd2737ade4e70c057ef4a49deb7cffe94b0fb9d7587c189d149823f21a1dc",
+    ),
+    (
+        "windows-arm64",
+        "c406c8a69a5a408e50624aa990fbb0a6266b3a4e83782a94de3cb96f50f86f10",
+    ),
+];
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -77,15 +139,13 @@ fn platform(os: &str, arch: &str) -> String {
 fn download(platform: &str, exe_name: &str, dest: &Path) {
     let zip_name = format!("rclone-{RCLONE_VERSION}-{platform}.zip");
     let zip_url = format!("{BASE_URL}/{RCLONE_VERSION}/{zip_name}");
-    let sums_url = format!("{BASE_URL}/{RCLONE_VERSION}/SHA256SUMS");
-
-    let sums = String::from_utf8(get(&sums_url)).expect("SHA256SUMS is not text");
-    let expected = sums
-        .lines()
-        .filter_map(|l| l.split_once("  "))
-        .find(|(_, name)| *name == zip_name)
-        .map(|(hash, _)| hash.to_string())
-        .unwrap_or_else(|| panic!("{zip_name} is not in {sums_url}"));
+    let expected = RCLONE_SHA256
+        .iter()
+        .find(|(p, _)| *p == platform)
+        .map(|(_, hash)| *hash)
+        .unwrap_or_else(|| {
+            panic!("no pinned SHA-256 for {zip_name}. Update RCLONE_SHA256 or set DRIVECRAFT_RCLONE_BIN.")
+        });
 
     let zip = get(&zip_url);
     let actual: String = Sha256::digest(&zip)

@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 const LATEST: &str = "https://api.github.com/repos/fballiano/drivecraft/releases/latest";
+const RELEASES_URL: &str = "https://github.com/fballiano/drivecraft/releases/latest";
 
 /// The version of this build, for example "0.9.0".
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -88,12 +89,16 @@ pub fn check() -> Result<Option<Update>> {
 fn newer(body: &Value, current: &str) -> Option<Update> {
     let tag = body["tag_name"].as_str()?;
     let version = tag.trim_start_matches('v');
+    let url = body["html_url"]
+        .as_str()
+        .filter(|u| {
+            u.starts_with("https://github.com/")
+                && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+        })
+        .unwrap_or(RELEASES_URL);
     (parse(version)? > parse(current)?).then(|| Update {
         version: version.to_string(),
-        url: body["html_url"]
-            .as_str()
-            .unwrap_or("https://github.com/fballiano/drivecraft/releases/latest")
-            .to_string(),
+        url: url.to_string(),
     })
 }
 
@@ -111,18 +116,31 @@ mod tests {
 
     #[test]
     fn only_a_newer_release_is_an_update() {
-        let release = |tag: &str| json!({"tag_name": tag, "html_url": "https://x/r"});
+        let release = |tag: &str| json!({"tag_name": tag, "html_url": "https://github.com/drivecraft-app/drivecraft/releases/tag/v0.10.0"});
         assert_eq!(
             newer(&release("v0.10.0"), "0.9.0"),
             Some(Update {
                 version: "0.10.0".into(),
-                url: "https://x/r".into()
+                url: "https://github.com/drivecraft-app/drivecraft/releases/tag/v0.10.0".into()
             })
         );
         assert_eq!(newer(&release("v0.9.0"), "0.9.0"), None);
         assert_eq!(newer(&release("v0.8.9"), "0.9.0"), None);
         assert_eq!(newer(&release("v1.0.0-rc1"), "0.9.0"), None);
         assert_eq!(newer(&json!({}), "0.9.0"), None);
+        for bad_url in [
+            "https://evil.example/r",
+            "file:///etc/passwd",
+            r"C:\Windows\System32\calc.exe",
+            "https://github.com/x\nfoo",
+        ] {
+            let u = newer(
+                &json!({"tag_name": "v0.10.0", "html_url": bad_url}),
+                "0.9.0",
+            )
+            .unwrap();
+            assert_eq!(u.url, RELEASES_URL, "{bad_url}");
+        }
     }
 
     #[test]

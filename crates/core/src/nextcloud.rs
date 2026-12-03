@@ -51,8 +51,7 @@ pub fn server(input: &str) -> Option<String> {
         && host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
-    let port_ok =
-        port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()));
+    let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
     let path_ok = path.split('/').all(|segment| {
         segment != ".."
             && segment
@@ -155,9 +154,11 @@ fn flow(body: &Value, server: &str) -> Option<Flow> {
     (safe_url(&flow.login, server) && safe_url(&flow.endpoint, server)).then_some(flow)
 }
 
-/// True for an `https` address, or for an address on the same server.
+/// True for an `https` address, or for an address on the same server,
+/// without whitespace or control characters.
 fn safe_url(url: &str, server: &str) -> bool {
-    url.starts_with("https://") || url.starts_with(&format!("{server}/"))
+    !url.chars().any(|c| c.is_control() || c.is_whitespace())
+        && (url.starts_with("https://") || url.starts_with(&format!("{server}/")))
 }
 
 /// Waits until the user approves DriveCraft in the browser, until `limit`,
@@ -266,6 +267,8 @@ mod tests {
             "https://cloud.example.com/../x",
             "https://cloud example.com",
             "https://cloud.example.com:port",
+            "https://cloud.example.com:0",
+            "https://cloud.example.com:99999",
             "--config=/etc/x",
             "https://-x.example.com",
         ] {
@@ -305,6 +308,8 @@ mod tests {
             "C:\\Windows\\System32\\calc.exe",
             "file:///etc",
             "http://other/x",
+            "https://cloud.example.com/login flow",
+            "https://cloud.example.com/login\nflow",
         ] {
             let bad = json!({
                 "poll": {"token": "t", "endpoint": "http://localhost:8080/login/v2/poll"},

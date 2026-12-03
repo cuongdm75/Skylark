@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use drivecraft_core::{
     Account, ChangeKind, Command, KeepState, Prefs, SignIn, SignInStep, Transfer,
-    available_providers, provider, provider_label,
+    available_providers, provider, provider_label, validate_oauth_credentials,
 };
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect,
@@ -19,8 +19,9 @@ use eframe::egui::{
 use crate::theme::{RADIUS, RADIUS_LG, Tokens, icon_font, medium, regular, semibold};
 use crate::widgets::{self, card, card_title, list_card, page_header, primary, secondary};
 use crate::{
-    AccountTab, App, Appearance, DirNode, Entry, EntryKind, Page, PasswordForm, SignOut, Status,
-    Syncing, Tree, dirs_home, file_manager_name, human_bytes, icons, open_in_file_manager,
+    AccountTab, App, Appearance, DirNode, Entry, EntryKind, MountTargetMode, OAuthForm, Page,
+    PasswordForm, SignOut, Status, Syncing, Tree, dirs_home, file_manager_name, human_bytes, icons,
+    open_in_file_manager, open_mount_point,
 };
 
 // ---------------------------------------------------------------- layout
@@ -403,9 +404,22 @@ fn accounts_card(app: &mut App, ui: &mut Ui, accounts: &[Account]) {
         card_title(ui, icons::LAPTOP, "Accounts on this computer", None);
         ui.add_space(4.0);
         let n = accounts.len();
+        let mount_available = app.mount_available();
+        let mount_reason = app
+            .mount_support
+            .as_ref()
+            .and_then(|s| s.reason.clone());
+        let mut mount_actions: Vec<(String, Option<String>)> = Vec::new();
+        let mut unmount_actions: Vec<String> = Vec::new();
         for (i, a) in accounts.iter().enumerate() {
             let status = app.account_status(&a.id);
             let line = status_text(app, &a.id, &status);
+            let mount_state = app.mount_status(&a.id).cloned();
+            let mounted_at = mount_state
+                .as_ref()
+                .filter(|m| m.mounted)
+                .and_then(|m| m.mount_point.clone());
+            let mount_busy = mount_state.as_ref().is_some_and(|m| m.busy);
             widgets::text_and_actions(
                 ui,
                 Align::Center,
@@ -433,11 +447,20 @@ fn accounts_card(app: &mut App, ui: &mut Ui, accounts: &[Account]) {
                                 )
                                 .truncate(),
                             );
+                            let location_line = if let Some(mp) = &mounted_at {
+                                format!("{} · Mounted at {mp}", short_path(&a.local_dir))
+                            } else {
+                                short_path(&a.local_dir)
+                            };
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(short_path(&a.local_dir))
+                                    RichText::new(location_line)
                                         .font(egui::FontId::monospace(11.0))
-                                        .color(t.text_faint),
+                                        .color(if mounted_at.is_some() {
+                                            t.success
+                                        } else {
+                                            t.text_faint
+                                        }),
                                 )
                                 .truncate(),
                             );
@@ -449,18 +472,65 @@ fn accounts_card(app: &mut App, ui: &mut Ui, accounts: &[Account]) {
                         app.page = Page::Account(a.id.clone());
                         app.account_tab = AccountTab::Folders;
                     }
-                    if secondary(ui, true, &format!("{}  Open", icons::FOLDER_OPEN))
-                        .on_hover_text(format!("Open in {}", file_manager_name()))
-                        .clicked()
-                    {
-                        let _ = std::fs::create_dir_all(&a.local_dir);
-                        open_in_file_manager(&a.local_dir);
+                    if let Some(mp) = &mounted_at {
+                        if secondary(ui, !mount_busy, "Unmount").clicked() {
+                            unmount_actions.push(a.id.clone());
+                        }
+                        if secondary(ui, true, &format!("{}  Open", icons::FOLDER_OPEN))
+                            .on_hover_text(format!("Open {mp} in {}", file_manager_name()))
+                            .clicked()
+                        {
+                            open_mount_point(mp);
+                        }
+                    } else {
+                        let mount_btn = secondary(
+                            ui,
+                            mount_available && !mount_busy,
+                            if mount_busy { "Mounting…" } else { "Mount" },
+                        );
+                        let mount_btn = if !mount_available {
+                            mount_btn.on_disabled_hover_text(
+                                mount_reason
+                                    .as_deref()
+                                    .unwrap_or("Virtual drive mounting is not available."),
+                            )
+                        } else {
+                            mount_btn.on_hover_text("Mount this cloud account as a local drive")
+                        };
+                        if mount_btn.clicked() {
+                            let target = a.mount_point.clone().or_else(|| {
+                                if cfg!(windows) {
+                                    Some("*".to_string())
+                                } else {
+                                    None
+                                }
+                            });
+                            mount_actions.push((a.id.clone(), target));
+                        }
+                        if secondary(ui, true, &format!("{}  Open", icons::FOLDER_OPEN))
+                            .on_hover_text(format!("Open in {}", file_manager_name()))
+                            .clicked()
+                        {
+                            let _ = std::fs::create_dir_all(&a.local_dir);
+                            open_in_file_manager(&a.local_dir);
+                        }
                     }
                 },
             );
             if i + 1 < n {
                 widgets::separator(ui);
             }
+        }
+        for (id, target) in mount_actions {
+            if let Some(mp) = target {
+                app.start_mount(&id, mp);
+            } else {
+                app.page = Page::Account(id);
+                app.account_tab = AccountTab::Account;
+            }
+        }
+        for id in unmount_actions {
+            app.start_unmount(&id);
         }
     });
 }
@@ -926,15 +996,42 @@ fn settings(app: &mut App, ui: &mut Ui) {
         });
         ui.add_space(10.0);
         if let Some((version, _)) = &app.rclone {
+            let mount_info = app.mount_support.as_ref().map(|m| {
+                let driver = m.driver.as_deref().unwrap_or("Mount");
+                if m.available {
+                    format!(" · {driver} ready")
+                } else {
+                    format!(" · {driver} unavailable")
+                }
+            });
             ui.label(
                 RichText::new(format!(
-                    "DriveCraft {} · bundled rclone {version}{}",
+                    "DriveCraft {} · bundled rclone {version}{}{}",
                     env!("CARGO_PKG_VERSION"),
-                    app.gpu_name.map(|g| format!(" · {g}")).unwrap_or_default()
+                    app.gpu_name.map(|g| format!(" · {g}")).unwrap_or_default(),
+                    mount_info.unwrap_or_default()
                 ))
                 .font(regular(11.5))
                 .color(t.text_faint),
             );
+            #[cfg(windows)]
+            {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(
+                        RichText::new("Windows virtual drives use WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos")
+                            .font(regular(11.0))
+                            .color(t.text_faint),
+                    );
+                    ui.hyperlink_to(
+                        RichText::new("(github.com/winfsp/winfsp)")
+                            .font(regular(11.0))
+                            .color(t.text_faint),
+                        "https://github.com/winfsp/winfsp",
+                    );
+                });
+            }
         }
     });
 }
@@ -1054,6 +1151,32 @@ fn first_sync_card(app: &mut App, ui: &mut Ui, account: &Account) {
                     app.engine
                         .send(Command::ConfirmSelection(account.id.clone()));
                     app.page = Page::Overview;
+                }
+            },
+        );
+        widgets::separator(ui);
+        widgets::text_and_actions(
+            ui,
+            Align::Center,
+            |ui| {
+                widgets::setting_label(
+                    ui,
+                    "Local folder",
+                    "Choose any physical folder on this computer to store synced files.",
+                );
+                path_label(ui, &account.local_dir);
+            },
+            |ui, ()| {
+                if secondary(ui, true, "Change folder…").clicked()
+                    && let Some(dir) = rfd::FileDialog::new()
+                        .set_directory(&account.local_dir)
+                        .pick_folder()
+                {
+                    app.engine.send(Command::UpdateAccount {
+                        account: account.id.clone(),
+                        name: account.name.clone(),
+                        local_dir: dir,
+                    });
                 }
             },
         );
@@ -1182,6 +1305,9 @@ fn account_settings(app: &mut App, ui: &mut Ui, account: &Account) {
         });
         ui.add_space(14.0);
 
+        mount_card(app, ui, account);
+        ui.add_space(14.0);
+
         card(ui, |ui| {
             card_title(ui, icons::REFRESH, "Sync", None);
             ui.add_space(6.0);
@@ -1229,6 +1355,355 @@ fn account_settings(app: &mut App, ui: &mut Ui, account: &Account) {
         });
     });
     sign_out_dialog(app, ui, account);
+}
+
+/// Virtual drive mounting (WinFsp on Windows, FUSE on Unix) for one account.
+fn mount_card(app: &mut App, ui: &mut Ui, account: &Account) {
+    let t = Tokens::of(ui);
+    let id = account.id.clone();
+    let support = app.mount_support.clone();
+    let mount_available = support.as_ref().is_some_and(|s| s.available);
+    let mount_state = app.mount_status(&id).cloned().unwrap_or_default();
+    let mounted = mount_state.mounted;
+    let mounted_at = mount_state.mount_point.clone();
+    let busy = mount_state.busy;
+
+    let (all_dirs, other_mounts) = match &app.settings {
+        Some(s) => (s.all_account_dirs(), s.other_mount_points(&id)),
+        None => (Vec::new(), Vec::new()),
+    };
+
+    let mut do_mount: Option<String> = None;
+    let mut do_unmount = false;
+    let mut do_save_mount: Option<(Option<String>, bool)> = None;
+
+    card(ui, |ui| {
+        card_title(
+            ui,
+            icons::LAPTOP,
+            "Virtual drive (Mount)",
+            Some(
+                "Mount this cloud account directly as a local drive or folder without \
+                 downloading all files first.",
+            ),
+        );
+        ui.add_space(8.0);
+
+        // WinFsp / FUSE status notice when unavailable.
+        if let Some(s) = &support
+            && !s.available
+        {
+            Frame::new()
+                .fill(t.warning_soft)
+                .corner_radius(CornerRadius::same(RADIUS))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(s.reason.as_deref().unwrap_or(
+                            "Virtual drive mounting is not available on this computer.",
+                        ))
+                        .font(regular(12.5))
+                        .color(t.text),
+                    );
+                });
+            ui.add_space(8.0);
+        }
+
+        // Live mount status & actions.
+        widgets::text_and_actions(
+            ui,
+            Align::Center,
+            |ui| {
+                ui.horizontal(|ui| {
+                    if busy {
+                        ui.add(egui::Spinner::new().size(14.0).color(t.accent));
+                        ui.label(
+                            RichText::new(if mounted {
+                                "Unmounting…"
+                            } else {
+                                "Mounting…"
+                            })
+                            .font(medium(13.0))
+                            .color(t.text_dim),
+                        );
+                    } else if mounted {
+                        let place = mounted_at.as_deref().unwrap_or("local drive");
+                        ui.label(
+                            RichText::new(icons::CIRCLE_CHECK)
+                                .font(icon_font(15.0))
+                                .color(t.success),
+                        );
+                        ui.label(
+                            RichText::new(format!("Mounted at {place}"))
+                                .font(medium(13.0))
+                                .color(t.success),
+                        );
+                    } else {
+                        let driver = support
+                            .as_ref()
+                            .and_then(|s| s.driver.as_deref())
+                            .unwrap_or("Virtual drive");
+                        ui.label(
+                            RichText::new(if mount_available {
+                                format!("Not mounted · {driver} ready")
+                            } else {
+                                "Not mounted".to_string()
+                            })
+                            .font(regular(13.0))
+                            .color(t.text_dim),
+                        );
+                    }
+                });
+            },
+            |ui, ()| {
+                if mounted {
+                    if secondary(ui, !busy, "Unmount").clicked() {
+                        do_unmount = true;
+                    }
+                    if let Some(mp) = &mounted_at
+                        && primary(ui, true, &format!("{}  Open", icons::FOLDER_OPEN))
+                            .on_hover_text(format!("Open {mp} in {}", file_manager_name()))
+                            .clicked()
+                    {
+                        open_mount_point(mp);
+                    }
+                }
+            },
+        );
+
+        if let Some(err) = &mount_state.error {
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(RichText::new(err).font(regular(12.5)).color(t.danger)).wrap(),
+            );
+        }
+
+        widgets::separator(ui);
+
+        // Mount target configuration.
+        let draft = app.mount_draft_mut(account);
+        if cfg!(windows) {
+            setting_row(
+                ui,
+                "Mount as",
+                "Choose a Windows drive letter or a physical local folder path.",
+                |ui, _| {
+                    let items = [
+                        (icons::LAPTOP, "Drive letter"),
+                        (icons::FOLDER, "Local folder"),
+                    ];
+                    let selected = match draft.mode {
+                        MountTargetMode::DriveLetter => 0,
+                        MountTargetMode::LocalFolder => 1,
+                    };
+                    if let Some(i) = widgets::segmented(ui, &items, selected)
+                        && !mounted
+                        && !busy
+                    {
+                        draft.mode = [MountTargetMode::DriveLetter, MountTargetMode::LocalFolder][i];
+                    }
+                },
+            );
+            ui.add_space(6.0);
+        }
+
+        match draft.mode {
+            MountTargetMode::DriveLetter if cfg!(windows) => {
+                setting_row(
+                    ui,
+                    "Drive letter",
+                    "Pick a free drive letter, or Auto to use the first available letter.",
+                    |ui, _| {
+                        let mut letters = drivecraft_core::available_drive_letters();
+                        if draft.drive_letter != "*"
+                            && !letters.iter().any(|l| l.eq_ignore_ascii_case(&draft.drive_letter))
+                        {
+                            letters.insert(0, draft.drive_letter.clone());
+                        }
+                        let selected_label = if draft.drive_letter == "*" {
+                            "Auto (next free)".to_string()
+                        } else {
+                            draft.drive_letter.clone()
+                        };
+                        ui.add_enabled_ui(!mounted && !busy, |ui| {
+                            egui::ComboBox::from_id_salt(("mount-drive", &id))
+                                .selected_text(selected_label)
+                                .width(160.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut draft.drive_letter,
+                                        "*".to_string(),
+                                        "Auto (next free)",
+                                    );
+                                    for letter in &letters {
+                                        ui.selectable_value(
+                                            &mut draft.drive_letter,
+                                            letter.clone(),
+                                            letter,
+                                        );
+                                    }
+                                });
+                        });
+                    },
+                );
+            }
+            _ => {
+                let folder_hint = if cfg!(windows) {
+                    "Pick an empty folder or type a new folder path (parent must exist)."
+                } else {
+                    "Pick an empty folder on this computer to mount the cloud drive."
+                };
+                let current_folder = draft.folder_path.trim().to_string();
+                let mut picked_folder: Option<PathBuf> = None;
+                widgets::text_and_actions(
+                    ui,
+                    Align::Center,
+                    |ui| {
+                        widgets::setting_label(ui, "Mount folder", folder_hint);
+                        ui.add_space(4.0);
+                        ui.add_enabled(
+                            !mounted && !busy,
+                            egui::TextEdit::singleline(&mut draft.folder_path)
+                                .desired_width(ui.available_width())
+                                .hint_text(if cfg!(windows) {
+                                    r"e.g. D:\Cloud\MyDrive"
+                                } else {
+                                    "/path/to/empty/folder"
+                                }),
+                        );
+                    },
+                    |ui, ()| {
+                        if secondary(ui, !mounted && !busy, "Choose folder…").clicked() {
+                            let mut dialog = rfd::FileDialog::new();
+                            let current = PathBuf::from(&current_folder);
+                            if current.is_dir() {
+                                dialog = dialog.set_directory(&current);
+                            } else if let Some(parent) = current.parent()
+                                && parent.is_dir()
+                            {
+                                dialog = dialog.set_directory(parent);
+                            }
+                            picked_folder = dialog.pick_folder();
+                        }
+                    },
+                );
+                if let Some(dir) = picked_folder {
+                    let chosen = resolve_picked_mount_folder(
+                        &dir,
+                        &account.name,
+                        &all_dirs,
+                        &other_mounts,
+                    );
+                    draft.folder_path = chosen.display().to_string();
+                }
+            }
+        }
+
+        let target = draft.target();
+        let validation_err = if !mounted {
+            target
+                .as_deref()
+                .and_then(|mp| drivecraft_core::check_mount_point(mp, &all_dirs, &other_mounts).err())
+        } else {
+            None
+        };
+        if let Some(err) = &validation_err {
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(RichText::new(err).font(regular(12.0)).color(t.danger)).wrap(),
+            );
+        }
+
+        if !mounted {
+            ui.add_space(8.0);
+            let target_changed = target != account.mount_point;
+            let target_valid = target.is_some() && validation_err.is_none();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_mount = mount_available && !busy && target_valid;
+                if primary(ui, can_mount, "Mount now").clicked()
+                    && let Some(mp) = target.clone()
+                {
+                    do_mount = Some(mp);
+                }
+                if target_changed && secondary(ui, !busy && target_valid, "Save target").clicked() {
+                    do_save_mount = Some((target.clone(), account.auto_mount));
+                }
+            });
+        }
+
+        widgets::separator(ui);
+        setting_row(
+            ui,
+            "Mount automatically at startup",
+            "Automatically mount this cloud drive when DriveCraft starts.",
+            |ui, _| {
+                let (rect, _) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::hover());
+                let on = account.auto_mount;
+                let enabled = mount_available
+                    && !busy
+                    && (on || (target.is_some() && validation_err.is_none()));
+                if widgets::toggle_at(
+                    ui,
+                    rect,
+                    Id::unique(("auto-mount", &id)),
+                    on,
+                    enabled,
+                    "Mount automatically at startup",
+                )
+                .clicked()
+                {
+                    let mp = target.clone().or_else(|| account.mount_point.clone());
+                    do_save_mount = Some((mp, !on));
+                }
+            },
+        );
+    });
+
+    if let Some(mp) = do_mount {
+        app.start_mount(&id, mp);
+    } else if do_unmount {
+        app.start_unmount(&id);
+    }
+    if let Some((mount_point, auto_mount)) = do_save_mount {
+        app.engine.send(Command::UpdateMount {
+            account: id,
+            mount_point,
+            auto_mount,
+        });
+    }
+}
+
+/// If the picked folder is already a valid mount point (e.g. an empty folder),
+/// keep it as-is. Otherwise (e.g. a non-empty parent folder or drive root),
+/// try appending a subfolder named after the account so WinFsp can mount there.
+fn resolve_picked_mount_folder(
+    dir: &Path,
+    account_name: &str,
+    all_dirs: &[PathBuf],
+    other_mounts: &[String],
+) -> PathBuf {
+    let raw = dir.display().to_string();
+    if drivecraft_core::check_mount_point(&raw, all_dirs, other_mounts).is_ok() {
+        return dir.to_path_buf();
+    }
+    let clean: String = account_name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '-',
+            _ if c.is_control() => '-',
+            _ => c,
+        })
+        .collect();
+    let leaf = clean.trim().trim_matches('.');
+    let leaf = if leaf.is_empty() { "Cloud" } else { leaf };
+    let sub = dir.join(leaf);
+    let sub_str = sub.display().to_string();
+    if drivecraft_core::check_mount_point(&sub_str, all_dirs, other_mounts).is_ok() {
+        sub
+    } else {
+        dir.to_path_buf()
+    }
 }
 
 /// Asks what happens to the folder of an account that signs out.
@@ -1570,7 +2045,11 @@ pub fn welcome(app: &mut App, ui: &mut Ui) {
                     .color(t.text_dim),
                 );
                 ui.add_space(22.0);
-                ui.with_layout(Layout::top_down(Align::Min), |ui| sign_in(app, ui));
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    add_account_folder_picker(app, ui);
+                    ui.add_space(12.0);
+                    sign_in(app, ui);
+                });
                 ui.add_space(28.0);
                 official_app_steps(ui);
                 ui.add_space(18.0);
@@ -1590,10 +2069,24 @@ fn add_account(app: &mut App, ui: &mut Ui) {
     page_header(
         ui,
         "Add account",
-        "Each account syncs to a folder of its own in ~/DriveCraft.",
+        "Connect a cloud account to a local folder on this computer, or mount it as a local drive.",
         |_| {},
     );
     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        card(ui, |ui| {
+            card_title(
+                ui,
+                icons::FOLDER,
+                "Local folder (optional)",
+                Some(
+                    "Choose a physical folder on this computer for this account, or leave \
+                     the default in ~/DriveCraft.",
+                ),
+            );
+            ui.add_space(8.0);
+            add_account_folder_picker(app, ui);
+        });
+        ui.add_space(14.0);
         card(ui, |ui| {
             card_title(ui, icons::CLOUD, "Select your cloud", None);
             ui.add_space(12.0);
@@ -1602,6 +2095,41 @@ fn add_account(app: &mut App, ui: &mut Ui) {
         ui.add_space(14.0);
         official_app_steps(ui);
     });
+}
+
+/// Optional physical local folder selector before signing in to a new account.
+fn add_account_folder_picker(app: &mut App, ui: &mut Ui) {
+    let t = Tokens::of(ui);
+    let current = app.add_local_dir.clone();
+    widgets::text_and_actions(
+        ui,
+        Align::Center,
+        |ui| {
+            if let Some(dir) = &current {
+                path_label(ui, dir);
+            } else {
+                ui.label(
+                    RichText::new("Default folder in ~/DriveCraft")
+                        .font(regular(12.5))
+                        .color(t.text_dim),
+                );
+            }
+        },
+        |ui, ()| {
+            if current.is_some() && secondary(ui, true, "Default").clicked() {
+                app.add_local_dir = None;
+            }
+            if secondary(ui, true, "Choose folder…").clicked() {
+                let mut dialog = rfd::FileDialog::new();
+                if let Some(dir) = &current {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(dir) = dialog.pick_folder() {
+                    app.add_local_dir = Some(dir);
+                }
+            }
+        },
+    );
 }
 
 /// One sign-in button for each provider, in one row if they fit, or the
@@ -1629,7 +2157,16 @@ fn sign_in(app: &mut App, ui: &mut Ui) {
                 }
                 app.add_field = None;
                 app.password_form = None;
-                if matches!(p.sign_in, SignIn::Password { .. }) {
+                app.oauth_form = None;
+                if p.custom_oauth {
+                    app.oauth_form = Some(OAuthForm {
+                        provider: p.id.to_string(),
+                        client_id: String::new(),
+                        client_secret: String::new(),
+                        show_secret: false,
+                        paste_error: None,
+                    });
+                } else if matches!(p.sign_in, SignIn::Password { .. }) {
                     app.password_form = Some(PasswordForm {
                         provider: p.id.to_string(),
                         account: None,
@@ -1643,6 +2180,9 @@ fn sign_in(app: &mut App, ui: &mut Ui) {
                     app.engine.send(Command::AddAccount {
                         provider: p.id.into(),
                         value: None,
+                        local_dir: app.add_local_dir.clone(),
+                        client_id: None,
+                        client_secret: None,
                     });
                 }
             }
@@ -1650,6 +2190,7 @@ fn sign_in(app: &mut App, ui: &mut Ui) {
         ui.add_space(gap - ui.spacing().item_spacing.y);
     }
     provider_field(app, ui);
+    oauth_form(app, ui);
     if app
         .password_form
         .as_ref()
@@ -1666,6 +2207,7 @@ fn start_sign_in_again(app: &mut App, account: &Account) {
     app.page = Page::Account(account.id.clone());
     app.add_field = None;
     app.password_form = None;
+    app.oauth_form = None;
     match provider(&account.provider).map(|p| &p.sign_in) {
         Some(SignIn::Password { .. }) => {
             app.password_form = Some(PasswordForm {
@@ -1882,12 +2424,18 @@ fn password_form(app: &mut App, ui: &mut Ui) {
         });
     });
     if send && let Some(form) = app.password_form.take() {
+        let local_dir = if form.account.is_none() {
+            app.add_local_dir.clone()
+        } else {
+            None
+        };
         app.engine.send(Command::SignInWithPassword {
             provider: form.provider,
             account: form.account,
             user: form.user,
             password: form.password,
             code: form.code,
+            local_dir,
         });
     } else if cancel {
         app.password_form = None;
@@ -1989,9 +2537,186 @@ fn provider_field(app: &mut App, ui: &mut Ui) {
         app.engine.send(Command::AddAccount {
             provider,
             value: Some(value),
+            local_dir: app.add_local_dir.clone(),
+            client_id: None,
+            client_secret: None,
         });
     } else if cancel {
         app.add_field = None;
+    }
+}
+
+fn read_clipboard_text() -> Result<String, String> {
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| format!("Cannot access clipboard: {e}"))?;
+    clipboard
+        .get_text()
+        .map_err(|e| format!("Clipboard has no text: {e}"))
+}
+
+/// A single-line text input with a clear contrasting frame and border, plus a
+/// Paste button (and optional extra action) on the right.
+fn oauth_input_row(
+    ui: &mut Ui,
+    label: &str,
+    hint: &str,
+    text: &mut String,
+    password: bool,
+    show_toggle: Option<&mut bool>,
+    paste_error: &mut Option<String>,
+) -> egui::Response {
+    let t = Tokens::of(ui);
+    let id = ui
+        .label(RichText::new(label).font(medium(13.0)).color(t.text))
+        .id;
+    let mut edit_resp: Option<egui::Response> = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let buttons_width = if show_toggle.is_some() { 132.0 } else { 68.0 };
+        let field_width = (ui.available_width() - buttons_width).max(160.0);
+        // Contrast the input box against `form_frame` (`t.field`) with a clear border.
+        let resp = ui
+            .scope(|ui| {
+                ui.visuals_mut().extreme_bg_color = t.card;
+                ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, t.field_border);
+                ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::new(1.0, t.accent_border);
+                ui.visuals_mut().widgets.active.bg_stroke = Stroke::new(1.5, t.accent);
+                ui.add_sized(
+                    vec2(field_width, 32.0),
+                    egui::TextEdit::singleline(text)
+                        .password(password)
+                        .hint_text(hint)
+                        .margin(Margin::symmetric(8, 6))
+                        .align(Align2::LEFT_CENTER),
+                )
+                .labelled_by(id)
+            })
+            .inner;
+        edit_resp = Some(resp);
+        if secondary(ui, true, "Paste")
+            .on_hover_text("Paste from clipboard (or press Ctrl+V)")
+            .clicked()
+        {
+            match read_clipboard_text() {
+                Ok(clip) => {
+                    *text = clip.trim().to_string();
+                    *paste_error = None;
+                }
+                Err(e) => {
+                    *paste_error = Some(e);
+                }
+            }
+        }
+        if let Some(show) = show_toggle {
+            let label = if *show { "Hide" } else { "Show" };
+            if secondary(ui, true, label).clicked() {
+                *show = !*show;
+            }
+        }
+    });
+    edit_resp.expect("edit response")
+}
+
+/// Custom OAuth Client ID and Client Secret form (for Google Drive).
+fn oauth_form(app: &mut App, ui: &mut Ui) {
+    let Some(provider_id) = app.oauth_form.as_ref().map(|f| f.provider.clone()) else {
+        return;
+    };
+    let label = provider_label(&provider_id).to_string();
+    let t = Tokens::of(ui);
+    let mut send: Option<(String, String)> = None;
+    let mut cancel = false;
+    form_frame(ui, |ui| {
+        let Some(form) = app.oauth_form.as_mut() else {
+            return;
+        };
+        ui.label(
+            RichText::new(format!("{label} OAuth credentials"))
+                .font(semibold(15.0))
+                .color(t.text),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Google Drive requires your own OAuth Client ID and Client Secret \
+                     (Desktop app) from Google Cloud Console. Paste them below with \
+                     Ctrl+V or the Paste buttons, then sign in via your browser.",
+                )
+                .font(regular(13.0))
+                .color(t.text_dim),
+            )
+            .wrap(),
+        );
+        if widgets::link(ui, "Open Google Cloud Console (Credentials)").clicked() {
+            crate::open_url("https://console.cloud.google.com/apis/credentials");
+        }
+        form_note(
+            ui,
+            icons::LOCK,
+            "Stored locally on this computer",
+            "DriveCraft saves these credentials only in its local rclone configuration \
+             to authenticate directly with Google.",
+        );
+        ui.add_space(2.0);
+        let mut enter = false;
+        let id_resp = oauth_input_row(
+            ui,
+            "Client ID",
+            "123456.apps.googleusercontent.com",
+            &mut form.client_id,
+            false,
+            None,
+            &mut form.paste_error,
+        );
+        enter |= id_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+        let secret_resp = oauth_input_row(
+            ui,
+            "Client Secret",
+            "GOCSPX-...",
+            &mut form.client_secret,
+            !form.show_secret,
+            Some(&mut form.show_secret),
+            &mut form.paste_error,
+        );
+        enter |= secret_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+        let validated = validate_oauth_credentials(&form.client_id, &form.client_secret);
+        let touched = !form.client_id.is_empty() || !form.client_secret.is_empty();
+        if let Some(err) = &form.paste_error {
+            ui.add(
+                egui::Label::new(RichText::new(err).font(regular(12.5)).color(t.danger)).wrap(),
+            );
+        } else if touched && let Err(err) = &validated {
+            ui.add(
+                egui::Label::new(RichText::new(err).font(regular(12.5)).color(t.danger)).wrap(),
+            );
+        }
+
+        ui.add_space(2.0);
+        let ready = validated.is_ok();
+        ui.horizontal(|ui| {
+            let clicked = primary(ui, ready, &format!("Sign in to {label}")).clicked();
+            if (clicked || (enter && ready))
+                && let Ok(pair) = validated
+            {
+                send = Some(pair);
+            }
+            cancel = secondary(ui, true, "Cancel").clicked();
+        });
+    });
+    if let Some((client_id, client_secret)) = send
+        && let Some(form) = app.oauth_form.take()
+    {
+        app.engine.send(Command::AddAccount {
+            provider: form.provider,
+            value: None,
+            local_dir: app.add_local_dir.clone(),
+            client_id: Some(client_id),
+            client_secret: Some(client_secret),
+        });
+    } else if cancel {
+        app.oauth_form = None;
     }
 }
 

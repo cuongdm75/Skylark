@@ -1,0 +1,156 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="DriveCraft"
+    Manufacturer="Fabrizio Balliano"
+    Version="$(var.Version)"
+    UpgradeCode="8D3E6B4A-2C5F-4A9E-9F1B-7E4A6D2C9B10"
+    Scope="perUser"
+    Compressed="yes">
+
+    <SummaryInformation
+      Description="DriveCraft cloud sync and virtual drive client"
+      Manufacturer="Fabrizio Balliano" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="DriveCraftIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="DriveCraftIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/fballiano/drivecraft" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <!-- Default ROOTDRIVE to WindowsVolume so CostInitialize does not select a
+         virtual/cloud drive (e.g. WinFsp OneDrive mount) with huge reported free space. -->
+    <SetProperty
+      Id="ROOTDRIVE"
+      Value="[WindowsVolume]"
+      Before="CostInitialize"
+      Sequence="both"
+      Condition="NOT ROOTDRIVE" />
+
+    <!-- Non-blocking WinFsp runtime detection; folder sync works without WinFsp,
+         and DriveCraft guides users to https://winfsp.dev at runtime when absent. -->
+    <Property Id="WINFSP_INSTALLED">
+      <RegistrySearch
+        Id="WinFspWow64Reg"
+        Root="HKLM"
+        Key="SOFTWARE\WinFsp"
+        Name="InstallDir"
+        Type="raw"
+        Bitness="always32" />
+      <RegistrySearch
+        Id="WinFspNativeReg"
+        Root="HKLM"
+        Key="SOFTWARE\WinFsp"
+        Name="InstallDir"
+        Type="raw"
+        Bitness="always64" />
+    </Property>
+
+    <StandardDirectory Id="System64Folder" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="DriveCraft">
+          <Component Id="DriveCraftExeComponent" Guid="A1F4B2C0-6E1D-4A88-9C31-100000000001">
+            <File Id="DriveCraftExe" Source="$(var.AppExePath)" />
+            <RegistryValue
+              Root="HKCU"
+              Key="Software\DriveCraft\Components"
+              Name="DriveCraftExe"
+              Type="integer"
+              Value="1"
+              KeyPath="yes" />
+          </Component>
+          <Component Id="RcloneExeComponent" Guid="A1F4B2C0-6E1D-4A88-9C31-100000000002">
+            <File Id="RcloneExe" Source="$(var.RcloneExePath)" />
+            <RegistryValue
+              Root="HKCU"
+              Key="Software\DriveCraft\Components"
+              Name="RcloneExe"
+              Type="integer"
+              Value="1"
+              KeyPath="yes" />
+          </Component>
+          <Component Id="LicenseMitComponent" Guid="A1F4B2C0-6E1D-4A88-9C31-100000000003">
+            <File Id="LicenseMit" Source="$(var.LicenseMitPath)" />
+            <RegistryValue
+              Root="HKCU"
+              Key="Software\DriveCraft\Components"
+              Name="LicenseMit"
+              Type="integer"
+              Value="1"
+              KeyPath="yes" />
+          </Component>
+          <Component Id="LicenseApacheComponent" Guid="A1F4B2C0-6E1D-4A88-9C31-100000000004">
+            <File Id="LicenseApache" Source="$(var.LicenseApachePath)" />
+            <RegistryValue
+              Root="HKCU"
+              Key="Software\DriveCraft\Components"
+              Name="LicenseApache"
+              Type="integer"
+              Value="1"
+              KeyPath="yes" />
+          </Component>
+          <Component Id="InstallFoldersComponent" Guid="A1F4B2C0-6E1D-4A88-9C31-100000000005">
+            <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+            <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+            <RegistryValue
+              Root="HKCU"
+              Key="Software\DriveCraft"
+              Name="InstallDir"
+              Type="string"
+              Value="[INSTALLFOLDER]"
+              KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcutComponent" Guid="A1F4B2C0-6E1D-4A88-9C31-100000000006">
+        <Shortcut
+          Id="DriveCraftStartMenuShortcut"
+          Name="DriveCraft"
+          Description="Sync and mount cloud storage accounts with DriveCraft"
+          Target="[INSTALLFOLDER]drivecraft.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="DriveCraftIcon.ico" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\DriveCraft"
+          Name="StartMenuShortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="DriveCraft" Level="1">
+      <ComponentRef Id="DriveCraftExeComponent" />
+      <ComponentRef Id="RcloneExeComponent" />
+      <ComponentRef Id="LicenseMitComponent" />
+      <ComponentRef Id="LicenseApacheComponent" />
+      <ComponentRef Id="InstallFoldersComponent" />
+      <ComponentRef Id="StartMenuShortcutComponent" />
+    </Feature>
+
+    <!-- Remove HKCU\...\Run\DriveCraft on uninstall only if it points to this installed drivecraft.exe.
+         Avoids PowerShell [...] syntax because MSI CustomAction.Target is a Formatted string. -->
+    <CustomAction
+      Id="CleanupAutostartRunKey"
+      Directory="System64Folder"
+      ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;&amp; { param($t) $p='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'; $v=(Get-ItemProperty -Path $p -Name 'DriveCraft' -ErrorAction SilentlyContinue).DriveCraft; if ($v) { $u=$v.ToString().Trim().TrimStart('\&quot;'); $tl=$t.ToLowerInvariant(); $ul=$u.ToLowerInvariant(); $n=$tl.Length; if ($ul.StartsWith($tl) -and ($ul.Length -eq $n -or $ul.Substring($n,1).Trim() -eq '' -or $ul.Substring($n,1) -eq '\&quot;')) { Remove-ItemProperty -Path $p -Name 'DriveCraft' -ErrorAction SilentlyContinue } } } \&quot;[INSTALLFOLDER]drivecraft.exe\&quot;&quot;"
+      Execute="immediate"
+      Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom
+        Action="CleanupAutostartRunKey"
+        After="InstallFinalize"
+        Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

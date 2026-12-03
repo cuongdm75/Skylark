@@ -17,8 +17,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use crate::mount::{self, MountSupport, check_mount_point_with, is_drive_letter, normalize_mount_point};
 use crate::nextcloud::Login;
-use crate::providers::{SignIn, provider_label, provider_of_remote};
+use crate::providers::{
+    Provider, SignIn, provider_label, provider_of_remote, validate_oauth_credentials,
+};
 use crate::rclone::{
     Rclone, command as rclone_command, config_section, default_config_file, find_binary,
     write_private,
@@ -40,6 +43,15 @@ pub enum Command {
     AddAccount {
         provider: String,
         value: Option<String>,
+        /// Optional physical local folder chosen by the user. When `None`,
+        /// DriveCraft uses `~/DriveCraft/<Account Name>`.
+        local_dir: Option<PathBuf>,
+        /// Custom OAuth Client ID (required when `Provider::custom_oauth` is true,
+        /// such as Google Drive).
+        client_id: Option<String>,
+        /// Custom OAuth Client Secret (required when `Provider::custom_oauth` is true,
+        /// such as Google Drive).
+        client_secret: Option<String>,
     },
     /// Signs out: removes the account and its rclone remote. With
     /// `trash_folder`, a last sync runs first; only after it succeeds does
@@ -54,6 +66,21 @@ pub enum Command {
         account: String,
         name: String,
         local_dir: PathBuf,
+    },
+    /// Mounts an account as a local virtual drive or folder using rclone mount.
+    /// `mount_point` may be `"*"` (auto drive letter on Windows), a drive
+    /// letter such as `"Z:"`, or a physical local folder path.
+    MountAccount {
+        account: String,
+        mount_point: String,
+    },
+    /// Unmounts an account's active virtual mount.
+    UnmountAccount(String),
+    /// Updates an account's persisted mount target and auto-mount preference.
+    UpdateMount {
+        account: String,
+        mount_point: Option<String>,
+        auto_mount: bool,
     },
     /// Lists the subfolders of a folder of an account. "" is the root.
     ListDir {
@@ -96,6 +123,8 @@ pub enum Command {
         user: String,
         password: String,
         code: String,
+        /// Optional physical local folder for a new account (`account.is_none()`).
+        local_dir: Option<PathBuf>,
     },
     /// The answer to `SignInStep::Question`, for example the code.
     SignInAnswer(String),
@@ -190,6 +219,15 @@ pub enum Event {
     },
     /// A newer release of DriveCraft exists (`update::check`).
     UpdateAvailable(crate::update::Update),
+    /// Whether virtual drive mounting (WinFsp on Windows, FUSE on Unix) is available.
+    MountSupport(MountSupport),
+    /// The virtual mount state of an account changed.
+    MountState {
+        account: String,
+        mount_point: Option<String>,
+        mounted: bool,
+        error: Option<String>,
+    },
 }
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -288,6 +326,8 @@ struct Runtime {
     /// True after DriveCraft released a stale bisync lock, until a sync
     /// succeeds. It releases a lock only once in a row.
     lock_released: bool,
+    /// Actual active mount point (e.g. `"Z:"` or `"D:\\Cloud\\OneDrive"`) if mounted.
+    mounted_at: Option<String>,
 }
 
 impl Runtime {
@@ -298,6 +338,7 @@ impl Runtime {
             last_ok: true,
             new_folders: None,
             lock_released: false,
+            mounted_at: None,
         }
     }
 }
@@ -369,6 +410,8 @@ struct Engine {
     /// True when this install checks for updates (`update::wanted`).
     update_wanted: bool,
     last_update_check: Option<Instant>,
+    /// Platform virtual-mount support detected at startup / rclone restart.
+    mount_support: MountSupport,
 }
 
 /// The time between two update checks.
@@ -402,6 +445,8 @@ struct SignInRun {
     /// sign-in as a different user must not change it: bisync would see
     /// different files and delete the local copies.
     webdav_url: Option<String>,
+    /// Optional user-chosen physical local folder for a new account.
+    local_dir: Option<PathBuf>,
 }
 
 impl SignInRun {
@@ -429,6 +474,7 @@ impl Engine {
             &rclone_env(&settings),
         )?;
         let version = rc.version()?;
+        let mount_support = mount::detect_support(&rc);
         emit.send(Event::Started {
             rclone_version: version,
             rclone_path: binary.clone(),
@@ -463,11 +509,14 @@ impl Engine {
             rclone_exits: Vec::new(),
             update_wanted: crate::update::wanted(),
             last_update_check: None,
+            mount_support,
         })
     }
 
     fn run(&mut self, rx: Receiver<Command>) {
         self.emit.send(Event::Settings(self.settings.clone()));
+        self.emit
+            .send(Event::MountSupport(self.mount_support.clone()));
         if let Some(remotes) = self.list_remotes() {
             // An account whose remote is not in the rclone file of DriveCraft
             // cannot sync. The user signs in again; the folder stays.
@@ -494,6 +543,7 @@ impl Engine {
             self.save();
         }
         self.forget_stale_passwords();
+        self.auto_mount_all();
         self.refresh_about_all();
         self.check_all_local_folders();
         loop {
@@ -512,7 +562,13 @@ impl Engine {
 
     fn handle(&mut self, cmd: Command) {
         match cmd {
-            Command::AddAccount { provider, value } => self.connect_account(provider, value),
+            Command::AddAccount {
+                provider,
+                value,
+                local_dir,
+                client_id,
+                client_secret,
+            } => self.connect_account(provider, value, local_dir, client_id, client_secret),
             Command::SignInAgain(id) => self.sign_in_again(&id),
             Command::SignInWithPassword {
                 provider,
@@ -520,7 +576,8 @@ impl Engine {
                 user,
                 password,
                 code,
-            } => self.sign_in_with_password(provider, account, user, password, code),
+                local_dir,
+            } => self.sign_in_with_password(provider, account, user, password, code, local_dir),
             Command::SignInAnswer(answer) => self.answer_sign_in(answer),
             Command::CancelSignIn => self.cancel_sign_in(),
             Command::BrowserSignInResult(Ok(())) => self.sign_in_complete(),
@@ -538,6 +595,16 @@ impl Engine {
                 name,
                 local_dir,
             } => self.report(|s| s.update_account(&account, name, local_dir)),
+            Command::MountAccount {
+                account,
+                mount_point,
+            } => self.mount_account(&account, mount_point),
+            Command::UnmountAccount(id) => self.unmount_account(&id),
+            Command::UpdateMount {
+                account,
+                mount_point,
+                auto_mount,
+            } => self.update_mount(&account, mount_point, auto_mount),
             Command::ListDir { account, path } => {
                 let result = self.list_dir(&account, &path).map_err(|e| format!("{e:#}"));
                 if let Err(e) = &result {
@@ -617,7 +684,14 @@ impl Engine {
         }
     }
 
-    fn connect_account(&mut self, provider: String, value: Option<String>) {
+    fn connect_account(
+        &mut self,
+        provider: String,
+        value: Option<String>,
+        local_dir: Option<PathBuf>,
+        client_id: Option<String>,
+        client_secret: Option<String>,
+    ) {
         let Some(p) = crate::providers::provider(&provider).filter(|p| p.available) else {
             self.error(None, format!("DriveCraft does not support \"{provider}\"."));
             return;
@@ -632,28 +706,24 @@ impl Engine {
         if self.sign_in_runs() {
             return;
         }
-        let mut accepted = None;
-        let mut options: Vec<(String, String)> = p
-            .options
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        if let Some(field) = &p.field {
-            // The value goes to the rclone command line, so only a value
-            // that passes the check of the field.
-            let Some(v) = value.as_deref().and_then(|v| field.accept(v)) else {
-                self.error(
-                    None,
-                    format!(
-                        "Cannot connect the account: the {} is not valid.",
-                        field.label
-                    ),
-                );
-                return;
-            };
-            accepted = Some(v.clone());
-            options.push((field.key.to_string(), v));
+        if let Some(dir) = &local_dir
+            && let Err(e) = self.validate_local_dir(dir, None)
+        {
+            self.error(None, format!("Cannot connect the account: {e:#}"));
+            return;
         }
+        let CreateOptions { options, accepted } = match build_create_options(
+            p,
+            value.as_deref(),
+            client_id.as_deref(),
+            client_secret.as_deref(),
+        ) {
+            Ok(res) => res,
+            Err(msg) => {
+                self.error(None, format!("Cannot connect the account: {msg}"));
+                return;
+            }
+        };
         let id = self.unused_remote(&provider);
         let run = SignInRun {
             id,
@@ -664,6 +734,7 @@ impl Engine {
             state: None,
             stop: None,
             webdav_url: None,
+            local_dir,
         };
         if matches!(p.sign_in, SignIn::LoginFlow) {
             // The value of the field is the server address.
@@ -784,6 +855,7 @@ impl Engine {
             state: None,
             stop: None,
             webdav_url: None,
+            local_dir: None,
         };
         if matches!(p.sign_in, SignIn::LoginFlow) {
             // The same server and the same user as before.
@@ -901,6 +973,7 @@ impl Engine {
         user: String,
         password: String,
         code: String,
+        local_dir: Option<PathBuf>,
     ) {
         let Some(p) =
             crate::providers::provider(&provider).filter(|p| p.available || account.is_some())
@@ -932,6 +1005,13 @@ impl Engine {
                 account.as_deref(),
                 format!("Type your {user_label} and your password."),
             );
+            return;
+        }
+        if account.is_none()
+            && let Some(dir) = &local_dir
+            && let Err(e) = self.validate_local_dir(dir, None)
+        {
+            self.error(None, format!("Cannot connect the account: {e:#}"));
             return;
         }
         let restart = !session_keys.is_empty() && account.is_some();
@@ -976,6 +1056,7 @@ impl Engine {
             state: None,
             stop: None,
             webdav_url: None,
+            local_dir: (!again).then_some(local_dir).flatten(),
         };
         if again && !session_keys.is_empty() {
             // Without the old session, rclone signs in with the password.
@@ -1125,7 +1206,9 @@ impl Engine {
 
     fn sign_in_finish(&mut self, run: SignInRun) {
         if !run.again {
-            if let Err(e) = self.add_account(run.id.clone(), run.provider.clone()) {
+            if let Err(e) =
+                self.add_account(run.id.clone(), run.provider.clone(), run.local_dir.clone())
+            {
                 let _ = self.rc.call("config/delete", json!({ "name": run.id }));
                 self.error(None, format!("Cannot connect the account: {e:#}"));
                 return;
@@ -1252,7 +1335,12 @@ impl Engine {
     /// Adds an account for the rclone remote `id`. Like the official
     /// client, a new account starts with all top-level folders on, but it
     /// does not sync before the user confirms the selection.
-    fn add_account(&mut self, id: String, provider: String) -> Result<()> {
+    fn add_account(
+        &mut self,
+        id: String,
+        provider: String,
+        chosen_dir: Option<PathBuf>,
+    ) -> Result<()> {
         if self.settings.account(&id).is_some() {
             return Ok(());
         }
@@ -1265,8 +1353,8 @@ impl Engine {
             .find(|name| !self.settings.accounts.iter().any(|a| &a.name == name))
             .expect("an unused account name exists");
         let taken = self.settings.other_account_dirs(&id);
-        let local_dir = new_account_dir(&home(), &name, &taken);
-        check_local_dir(&local_dir, &home(), &taken)?;
+        let local_dir = chosen_dir.unwrap_or_else(|| new_account_dir(&home(), &name, &taken));
+        self.validate_local_dir(&local_dir, Some(&id))?;
         let mut account = Account {
             id: id.clone(),
             name: name.clone(),
@@ -1357,6 +1445,14 @@ impl Engine {
         let Some(account) = self.settings.account(id).cloned() else {
             return Ok(());
         };
+        if self
+            .runtimes
+            .get(id)
+            .and_then(|r| r.mounted_at.as_ref())
+            .is_some()
+        {
+            self.unmount_account(id);
+        }
         let trashed = trash_folder && account.local_dir.exists();
         if trashed {
             // The same checks as before each sync: never the home folder,
@@ -1420,7 +1516,6 @@ impl Engine {
     }
 
     fn update_account(&mut self, id: &str, name: String, local_dir: PathBuf) -> Result<()> {
-        let others = self.settings.other_account_dirs(id);
         let syncing = self.sync.as_ref().is_some_and(|s| s.account == id);
         let Some(account) = self.settings.account(id).cloned() else {
             return Ok(());
@@ -1436,7 +1531,7 @@ impl Engine {
             if syncing {
                 bail!("Wait until the sync is complete, then change the folder.");
             }
-            check_local_dir(&local_dir, &home(), &others)?;
+            self.validate_local_dir(&local_dir, Some(id))?;
             // The old folder stays as it is. The next sync fills the new folder.
             if let Some(a) = self.settings.account_mut(id) {
                 a.local_dir = local_dir.clone();
@@ -1452,6 +1547,272 @@ impl Engine {
         }
         self.save();
         Ok(())
+    }
+
+    // ----- mounts -----
+
+    /// Validates a physical synced folder against `check_local_dir` and all
+    /// configured or active virtual folder mount points.
+    fn validate_local_dir(&self, local_dir: &Path, account_id: Option<&str>) -> Result<()> {
+        let others = match account_id {
+            Some(id) => self.settings.other_account_dirs(id),
+            None => self.settings.all_account_dirs(),
+        };
+        check_local_dir(local_dir, &home(), &others)?;
+        let real = crate::settings::resolve(local_dir);
+        for mp in self.all_mount_points_except("") {
+            let norm = normalize_mount_point(&mp);
+            if norm.is_empty() || norm == "*" || is_drive_letter(&norm) {
+                continue;
+            }
+            let mp_real = crate::settings::resolve(Path::new(&norm));
+            if real.starts_with(&mp_real) || mp_real.starts_with(&real) {
+                bail!(
+                    "{} overlaps with virtual mount {}. Choose a separate folder.",
+                    local_dir.display(),
+                    norm
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Configured and active mount points of all accounts except `exclude_id`.
+    /// Pass `""` to collect all accounts' mount points.
+    fn all_mount_points_except(&self, exclude_id: &str) -> Vec<String> {
+        let mut out = if exclude_id.is_empty() {
+            self.settings
+                .accounts
+                .iter()
+                .filter_map(|a| a.mount_point.clone())
+                .collect::<Vec<_>>()
+        } else {
+            self.settings.other_mount_points(exclude_id)
+        };
+        for (id, r) in &self.runtimes {
+            if id != exclude_id
+                && let Some(mp) = &r.mounted_at
+                && !out.iter().any(|existing| existing == mp)
+            {
+                out.push(mp.clone());
+            }
+        }
+        out
+    }
+
+    fn mount_account(&mut self, id: &str, mount_point: String) {
+        let Some(account) = self.settings.account(id).cloned() else {
+            return;
+        };
+        if !self.mount_support.available {
+            let msg = self
+                .mount_support
+                .reason
+                .clone()
+                .unwrap_or_else(|| "Mounting is not available on this computer.".into());
+            self.emit.send(Event::MountState {
+                account: id.to_string(),
+                mount_point: None,
+                mounted: false,
+                error: Some(msg.clone()),
+            });
+            self.error(Some(id), format!("Cannot mount \"{}\": {msg}", account.name));
+            return;
+        }
+        if account.needs_sign_in {
+            let msg = format!(
+                "Sign in to \"{}\" again before mounting it.",
+                account.name
+            );
+            self.emit.send(Event::MountState {
+                account: id.to_string(),
+                mount_point: None,
+                mounted: false,
+                error: Some(msg.clone()),
+            });
+            self.error(Some(id), msg);
+            return;
+        }
+
+        let norm = normalize_mount_point(&mount_point);
+        if let Some(current) = self
+            .runtimes
+            .get(id)
+            .and_then(|r| r.mounted_at.clone())
+        {
+            if current.eq_ignore_ascii_case(&norm) {
+                self.emit.send(Event::MountState {
+                    account: id.to_string(),
+                    mount_point: Some(current),
+                    mounted: true,
+                    error: None,
+                });
+                return;
+            }
+            self.unmount_account(id);
+        }
+
+        let all_dirs = self.settings.all_account_dirs();
+        let other_mounts = self.all_mount_points_except(id);
+        if let Err(msg) = check_mount_point_with(&norm, &home(), &all_dirs, &other_mounts, false) {
+            self.emit.send(Event::MountState {
+                account: id.to_string(),
+                mount_point: None,
+                mounted: false,
+                error: Some(msg.clone()),
+            });
+            self.error(Some(id), format!("Cannot mount \"{}\": {msg}", account.name));
+            return;
+        }
+
+        match mount::mount(
+            &self.rc,
+            &account.remote_fs(),
+            &norm,
+            &account.name,
+            &account.mount_vfs_cache,
+        ) {
+            Ok(actual) => {
+                if let Some(r) = self.runtimes.get_mut(id) {
+                    r.mounted_at = Some(actual.clone());
+                }
+                if let Some(a) = self.settings.account_mut(id) {
+                    a.mount_point = Some(norm);
+                }
+                self.save();
+                self.emit.send(Event::MountState {
+                    account: id.to_string(),
+                    mount_point: Some(actual.clone()),
+                    mounted: true,
+                    error: None,
+                });
+                self.log(
+                    Some(id),
+                    format!("\"{}\" is mounted at {actual}.", account.name),
+                );
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                self.emit.send(Event::MountState {
+                    account: id.to_string(),
+                    mount_point: None,
+                    mounted: false,
+                    error: Some(msg.clone()),
+                });
+                self.error(
+                    Some(id),
+                    format!("Cannot mount \"{}\": {msg}", account.name),
+                );
+            }
+        }
+    }
+
+    fn unmount_account(&mut self, id: &str) {
+        let name = self
+            .settings
+            .account(id)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| id.to_string());
+        let Some(mounted_at) = self
+            .runtimes
+            .get(id)
+            .and_then(|r| r.mounted_at.clone())
+        else {
+            self.emit.send(Event::MountState {
+                account: id.to_string(),
+                mount_point: None,
+                mounted: false,
+                error: None,
+            });
+            return;
+        };
+        match mount::unmount(&self.rc, &mounted_at) {
+            Ok(()) => {
+                if let Some(r) = self.runtimes.get_mut(id) {
+                    r.mounted_at = None;
+                }
+                self.emit.send(Event::MountState {
+                    account: id.to_string(),
+                    mount_point: None,
+                    mounted: false,
+                    error: None,
+                });
+                self.log(
+                    Some(id),
+                    format!("\"{name}\" was unmounted from {mounted_at}."),
+                );
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                self.emit.send(Event::MountState {
+                    account: id.to_string(),
+                    mount_point: Some(mounted_at.clone()),
+                    mounted: true,
+                    error: Some(msg.clone()),
+                });
+                self.error(
+                    Some(id),
+                    format!("Cannot unmount \"{name}\" from {mounted_at}: {msg}"),
+                );
+            }
+        }
+    }
+
+    fn update_mount(&mut self, id: &str, mount_point: Option<String>, auto_mount: bool) {
+        let Some(account) = self.settings.account(id).cloned() else {
+            return;
+        };
+        let normalized = mount_point
+            .map(|m| normalize_mount_point(&m))
+            .filter(|m| !m.is_empty());
+        let current_mounted = self.runtimes.get(id).and_then(|r| r.mounted_at.clone());
+        if let Some(mp) = &normalized {
+            let same_as_active = current_mounted
+                .as_deref()
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(mp))
+                || (mp == "*" && current_mounted.is_some());
+            let all_dirs = self.settings.all_account_dirs();
+            let other_mounts = self.all_mount_points_except(id);
+            if let Err(msg) = check_mount_point_with(
+                mp,
+                &home(),
+                &all_dirs,
+                &other_mounts,
+                same_as_active,
+            ) {
+                self.error(
+                    Some(id),
+                    format!("Cannot update mount settings for \"{}\": {msg}", account.name),
+                );
+                return;
+            }
+        }
+        // If mounted and the configured target changed or was cleared, unmount first.
+        let target_changed = account.mount_point != normalized;
+        if current_mounted.is_some() && target_changed {
+            self.unmount_account(id);
+        }
+        if let Some(a) = self.settings.account_mut(id) {
+            a.mount_point = normalized;
+            a.auto_mount = auto_mount;
+        }
+        self.save();
+    }
+
+    fn auto_mount_all(&mut self) {
+        if !self.mount_support.available {
+            return;
+        }
+        let to_mount: Vec<(String, String)> = self
+            .settings
+            .accounts
+            .iter()
+            .filter(|a| a.auto_mount && !a.needs_sign_in)
+            .filter_map(|a| Some((a.id.clone(), a.mount_point.clone()?)))
+            .collect();
+        for (id, mp) in to_mount {
+            self.mount_account(&id, mp);
+        }
     }
 
     /// Asks GitHub for a new version, once a day, on a thread of its own.
@@ -1555,6 +1916,26 @@ impl Engine {
     /// while no sync runs.
     fn restart_rclone(&mut self) {
         self.restart_rclone = false;
+        let previously_mounted: Vec<(String, String)> = self
+            .settings
+            .accounts
+            .iter()
+            .filter_map(|a| {
+                let active = self.runtimes.get(&a.id)?.mounted_at.clone()?;
+                let target = a.mount_point.clone().unwrap_or(active);
+                Some((a.id.clone(), target))
+            })
+            .collect();
+        for (id, r) in &mut self.runtimes {
+            if r.mounted_at.take().is_some() {
+                self.emit.send(Event::MountState {
+                    account: id.clone(),
+                    mount_point: None,
+                    mounted: false,
+                    error: None,
+                });
+            }
+        }
         self.rc.stop();
         match Rclone::start(
             &self.binary,
@@ -1564,9 +1945,32 @@ impl Engine {
             &rclone_env(&self.settings),
         ) {
             Ok(rc) => {
+                self.mount_support = mount::detect_support(&rc);
                 self.rc = rc;
+                self.emit
+                    .send(Event::MountSupport(self.mount_support.clone()));
                 for r in self.runtimes.values_mut() {
                     r.last_sync = None;
+                }
+                for (id, target) in previously_mounted {
+                    self.mount_account(&id, target);
+                }
+                let auto_targets: Vec<(String, String)> = self
+                    .settings
+                    .accounts
+                    .iter()
+                    .filter(|a| {
+                        a.auto_mount
+                            && !a.needs_sign_in
+                            && self
+                                .runtimes
+                                .get(&a.id)
+                                .is_some_and(|r| r.mounted_at.is_none())
+                    })
+                    .filter_map(|a| Some((a.id.clone(), a.mount_point.clone()?)))
+                    .collect();
+                for (id, target) in auto_targets {
+                    self.mount_account(&id, target);
                 }
             }
             Err(e) => self.emit.send(Event::Fatal(format!("{e:#}"))),
@@ -2475,6 +2879,45 @@ fn wait_for_sign_in(mut child: std::process::Child, limit: Duration) -> Result<(
     }
 }
 
+struct CreateOptions {
+    options: Vec<(String, String)>,
+    accepted: Option<String>,
+}
+
+/// Builds the `rclone config create` key/value options for `p`, validating
+/// any provider field and custom OAuth credentials.
+fn build_create_options(
+    p: &Provider,
+    value: Option<&str>,
+    client_id: Option<&str>,
+    client_secret: Option<&str>,
+) -> std::result::Result<CreateOptions, String> {
+    let mut accepted = None;
+    let mut options: Vec<(String, String)> = p
+        .options
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    if let Some(field) = &p.field {
+        // The value goes to the rclone command line, so only a value
+        // that passes the check of the field.
+        let Some(v) = value.and_then(|v| field.accept(v)) else {
+            return Err(format!("the {} is not valid.", field.label));
+        };
+        accepted = Some(v.clone());
+        options.push((field.key.to_string(), v));
+    }
+    if p.custom_oauth {
+        let (id, secret) = validate_oauth_credentials(
+            client_id.unwrap_or_default(),
+            client_secret.unwrap_or_default(),
+        )?;
+        options.push(("client_id".into(), id));
+        options.push(("client_secret".into(), secret));
+    }
+    Ok(CreateOptions { options, accepted })
+}
+
 /// The rclone options that come from the settings, as environment
 /// variables. One switch covers each provider that can block files.
 fn rclone_env(settings: &Settings) -> Vec<(&'static str, &'static str)> {
@@ -2605,5 +3048,30 @@ mod tests {
             live_transfers(&v, "onedrive:", &mut seen),
             LiveTransfers::default()
         );
+    }
+
+    #[test]
+    fn google_drive_create_options_require_and_plumb_oauth_credentials() {
+        let drive = crate::providers::provider("drive").unwrap();
+        assert!(build_create_options(drive, None, None, None).is_err());
+        assert!(build_create_options(drive, None, Some("123.apps.googleusercontent.com"), None).is_err());
+        let CreateOptions {
+            options: opts,
+            accepted,
+        } = build_create_options(
+            drive,
+            None,
+            Some(" 123456.apps.googleusercontent.com "),
+            Some(" GOCSPX-secret_123 "),
+        )
+        .unwrap();
+        assert_eq!(accepted, None);
+        assert!(opts.contains(&("scope".into(), "drive".into())));
+        assert!(opts.contains(&("skip_gdocs".into(), "true".into())));
+        assert!(opts.contains(&(
+            "client_id".into(),
+            "123456.apps.googleusercontent.com".into()
+        )));
+        assert!(opts.contains(&("client_secret".into(), "GOCSPX-secret_123".into())));
     }
 }

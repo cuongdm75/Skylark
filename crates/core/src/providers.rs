@@ -24,6 +24,9 @@ pub struct Provider {
     /// A value that the user types before the sign-in.
     pub field: Option<Field>,
     pub sign_in: SignIn,
+    /// True when the provider requires the user's own OAuth Client ID and
+    /// Client Secret before launching the browser sign-in flow (Google Drive).
+    pub custom_oauth: bool,
     /// True when rclone cannot set modification times on the provider
     /// (`Precision` is `ModTimeNotSupported`). Then bisync cannot find the
     /// newer version, so this computer is the master: a resync keeps the
@@ -92,6 +95,33 @@ fn nextcloud_server(value: &str) -> bool {
     crate::nextcloud::server(value).is_some()
 }
 
+/// Validates and trims a custom OAuth Client ID and Client Secret (e.g. for
+/// Google Drive). Rejects empty values, whitespace, control characters, and
+/// leading `-` (which could be parsed as a CLI flag by rclone).
+pub fn validate_oauth_credentials(
+    client_id: &str,
+    client_secret: &str,
+) -> Result<(String, String), String> {
+    let id = client_id.trim();
+    let secret = client_secret.trim();
+    if id.is_empty() {
+        return Err("Enter your OAuth Client ID.".into());
+    }
+    if secret.is_empty() {
+        return Err("Enter your OAuth Client Secret.".into());
+    }
+    let valid = |s: &str| {
+        !s.starts_with('-') && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+    };
+    if !valid(id) {
+        return Err("The OAuth Client ID contains invalid characters.".into());
+    }
+    if !valid(secret) {
+        return Err("The OAuth Client Secret contains invalid characters.".into());
+    }
+    Ok((id.to_string(), secret.to_string()))
+}
+
 pub const PROVIDERS: &[Provider] = &[
     Provider {
         id: "onedrive",
@@ -101,6 +131,7 @@ pub const PROVIDERS: &[Provider] = &[
         available: true,
         field: None,
         sign_in: SignIn::Browser,
+        custom_oauth: false,
         computer_wins: false,
     },
     Provider {
@@ -112,12 +143,12 @@ pub const PROVIDERS: &[Provider] = &[
         // (deleting the export deletes the document). They stay only online.
         options: &[("scope", "drive"), ("skip_gdocs", "true")],
         // rclone's shared Google client ID stops working during 2026, and
-        // rclone 1.76 refuses it by default. Google Drive needs a client ID
-        // of its own first (a Google Cloud project, and Google's review of
-        // the "drive" scope).
-        available: false,
+        // rclone 1.76 refuses it by default. Users supply their own Google
+        // Cloud OAuth Client ID & Client Secret (`custom_oauth: true`).
+        available: true,
         field: None,
         sign_in: SignIn::Browser,
+        custom_oauth: true,
         computer_wins: false,
     },
     Provider {
@@ -128,6 +159,7 @@ pub const PROVIDERS: &[Provider] = &[
         available: true,
         field: None,
         sign_in: SignIn::Browser,
+        custom_oauth: false,
         computer_wins: false,
     },
     Provider {
@@ -138,6 +170,7 @@ pub const PROVIDERS: &[Provider] = &[
         available: true,
         field: None,
         sign_in: SignIn::Browser,
+        custom_oauth: false,
         computer_wins: false,
     },
     Provider {
@@ -148,6 +181,7 @@ pub const PROVIDERS: &[Provider] = &[
         available: true,
         field: None,
         sign_in: SignIn::Browser,
+        custom_oauth: false,
         computer_wins: false,
     },
     Provider {
@@ -164,6 +198,7 @@ pub const PROVIDERS: &[Provider] = &[
             check: digits,
         }),
         sign_in: SignIn::Browser,
+        custom_oauth: false,
         computer_wins: false,
     },
     Provider {
@@ -174,6 +209,7 @@ pub const PROVIDERS: &[Provider] = &[
         available: true,
         field: None,
         sign_in: SignIn::Browser,
+        custom_oauth: false,
         computer_wins: false,
     },
     Provider {
@@ -184,6 +220,7 @@ pub const PROVIDERS: &[Provider] = &[
         available: true,
         field: None,
         sign_in: SignIn::Browser,
+        custom_oauth: false,
         computer_wins: false,
     },
     Provider {
@@ -205,6 +242,7 @@ pub const PROVIDERS: &[Provider] = &[
             code: None,
             session_keys: &[],
         },
+        custom_oauth: false,
         computer_wins: false,
     },
     Provider {
@@ -222,6 +260,7 @@ pub const PROVIDERS: &[Provider] = &[
             code: Some(("2fa", "Two-factor code (only if your account uses it)")),
             session_keys: &["session_id", "master_key"],
         },
+        custom_oauth: false,
         // rclone cannot set modification times on MEGA.
         computer_wins: true,
     },
@@ -240,6 +279,7 @@ pub const PROVIDERS: &[Provider] = &[
             check: nextcloud_server,
         }),
         sign_in: SignIn::LoginFlow,
+        custom_oauth: false,
         computer_wins: false,
     },
 ];
@@ -322,5 +362,34 @@ mod tests {
         assert!(field.accept(" cloud.example.com ").is_some());
         assert_eq!(field.accept("http://cloud.example.com"), None);
         assert_eq!(field.accept("--config=/etc/x"), None);
+    }
+
+    #[test]
+    fn google_drive_is_available_with_custom_oauth() {
+        let drive = provider("drive").expect("drive provider exists");
+        assert!(drive.available);
+        assert!(drive.custom_oauth);
+        assert!(matches!(drive.sign_in, SignIn::Browser));
+        assert!(available_providers().any(|p| p.id == "drive"));
+        assert!(!provider("onedrive").unwrap().custom_oauth);
+    }
+
+    #[test]
+    fn oauth_credentials_validation_trims_and_rejects_bad_values() {
+        assert_eq!(
+            validate_oauth_credentials(
+                " 123456.apps.googleusercontent.com ",
+                " GOCSPX-abc_123 "
+            ),
+            Ok((
+                "123456.apps.googleusercontent.com".into(),
+                "GOCSPX-abc_123".into()
+            ))
+        );
+        assert!(validate_oauth_credentials("", "GOCSPX-abc").is_err());
+        assert!(validate_oauth_credentials("123.apps.googleusercontent.com", "  ").is_err());
+        assert!(validate_oauth_credentials("--config=/etc/x", "GOCSPX-abc").is_err());
+        assert!(validate_oauth_credentials("id with space", "GOCSPX-abc").is_err());
+        assert!(validate_oauth_credentials("123.apps.googleusercontent.com", "-flag").is_err());
     }
 }
