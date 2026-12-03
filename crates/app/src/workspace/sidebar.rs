@@ -268,6 +268,10 @@ pub(super) enum SidebarAction {
     OpenCloudLocal(String),
     /// Opens the account's mounted Windows virtual drive (`Z:\`) in the active tab.
     OpenCloudMount(String),
+    /// Mounts the account as a Windows virtual drive (or opens Account tab if WinFsp missing).
+    MountCloudAccount(String),
+    /// Unmounts the account's Windows virtual drive.
+    UnmountCloudAccount(String),
     /// Triggers per-account sync (`Command::SyncAccount`).
     SyncCloudAccount(String),
 }
@@ -344,7 +348,8 @@ const fn menu_glyph(action: &SidebarAction) -> Option<Icon> {
         A::OpenCloudAccount(_) => Icon::Settings,
         A::BrowseCloudOnline(_) => Icon::Globe,
         A::OpenCloudLocal(_) => Icon::Folder,
-        A::OpenCloudMount(_) => Icon::Drive,
+        A::OpenCloudMount(_) | A::MountCloudAccount(_) => Icon::Drive,
+        A::UnmountCloudAccount(_) => Icon::Power,
         A::SyncCloudAccount(_) => Icon::Refresh,
     })
 }
@@ -425,6 +430,8 @@ const fn menu_group(action: &SidebarAction) -> u8 {
         | A::BrowseCloudOnline(_)
         | A::OpenCloudLocal(_)
         | A::OpenCloudMount(_)
+        | A::MountCloudAccount(_)
+        | A::UnmountCloudAccount(_)
         | A::SyncCloudAccount(_) => 2,
         A::ShelfToHere { .. } => 9,
         A::ShelfClear | A::ShelfRemove(_) => 10,
@@ -3160,6 +3167,18 @@ impl Workspace {
                                 )),
                                 SidebarAction::OpenCloudMount(id_menu.clone()),
                             ));
+                            items.push((
+                                SharedString::from(format!(
+                                    "{} ({letter}:)",
+                                    t!("cloud.unmount_action")
+                                )),
+                                SidebarAction::UnmountCloudAccount(id_menu.clone()),
+                            ));
+                        } else {
+                            items.push(row(
+                                t!("cloud.mount_action"),
+                                SidebarAction::MountCloudAccount(id_menu.clone()),
+                            ));
                         }
                         items.push(row(
                             t!("cloud.manage_account"),
@@ -3195,11 +3214,19 @@ impl Workspace {
                                         .text_size(theme::fs_13())
                                         .text_color(theme::text())
                                         .truncate()
-                                        .child(match mounted_letter {
-                                            Some(c) => format!("{name} ({c}:)"),
-                                            None => name,
-                                        }),
-                                ),
+                                        .child(name),
+                                )
+                                .children(mounted_letter.map(|c| {
+                                    div()
+                                        .flex_none()
+                                        .px(theme::s_4())
+                                        .rounded(theme::r_4())
+                                        .bg(theme::signal_wash())
+                                        .text_size(theme::fs_11())
+                                        .font_weight(theme::FW_STRONG)
+                                        .text_color(theme::signal())
+                                        .child(format!("{c}:"))
+                                })),
                         )
                         .child(
                             div()
@@ -4625,6 +4652,30 @@ impl Workspace {
                     let view = self.active_view().clone();
                     view.update(cx, |e, cx| e.navigate(root, arke_core::NavKind::New, cx));
                     self.focus_active(window, cx);
+                }
+            }
+            SidebarAction::MountCloudAccount(id) => {
+                let state = crate::cloud_store::CloudStore::global(cx).map(|s| {
+                    let st = s.read(cx);
+                    (
+                        st.winfsp_installed,
+                        st.account(&id).and_then(|a| a.mount_letter),
+                    )
+                });
+                if let Some((winfsp, letter)) = state {
+                    if winfsp {
+                        if let Some(store) = crate::cloud_store::CloudStore::global(cx) {
+                            store.read(cx).set_mount(id, true, letter);
+                        }
+                    } else {
+                        self.open_cloud_account_settings(id, false, window, cx);
+                    }
+                }
+            }
+            SidebarAction::UnmountCloudAccount(id) => {
+                if let Some(store) = crate::cloud_store::CloudStore::global(cx) {
+                    let letter = store.read(cx).account(&id).and_then(|a| a.mount_letter);
+                    store.read(cx).set_mount(id, false, letter);
                 }
             }
             SidebarAction::SyncCloudAccount(id) => {

@@ -104,6 +104,25 @@ impl Workspace {
         );
     }
 
+    /// Opens or focuses a specific Cloud Account's Account/Virtual Drive settings tab.
+    pub(super) fn open_cloud_account_settings(
+        &mut self,
+        id: String,
+        own_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_cloud_view(
+            CloudView::Account {
+                id,
+                tab: CloudAccountTab::Account,
+            },
+            own_tab,
+            window,
+            cx,
+        );
+    }
+
     fn open_cloud_view(
         &mut self,
         view: CloudView,
@@ -277,6 +296,8 @@ impl Workspace {
         let new_folders = store.new_folders.clone();
         let storage = store.storage.clone();
         let syncing = store.syncing.clone();
+        let winfsp_installed = store.winfsp_installed;
+        let mounts = store.mounts.clone();
 
         let mut col = div().flex().flex_col().gap(theme::s_16());
 
@@ -481,7 +502,13 @@ impl Workspace {
             for account in &accounts {
                 let id_manage = account.id.clone();
                 let id_online = account.id.clone();
+                let id_mount = account.id.clone();
                 let local_dir = account.local_dir.clone();
+                let pref_letter = account.mount_letter;
+                let mounted_letter = mounts
+                    .get(&account.id)
+                    .filter(|m| m.mounted)
+                    .and_then(|m| m.letter);
                 let quota = storage.get(&account.id).copied();
                 let mut left = div()
                     .flex()
@@ -531,6 +558,34 @@ impl Workspace {
                     );
                 }
 
+                let mount_btn = if let Some(letter) = mounted_letter {
+                    let drive_path = std::path::PathBuf::from(format!("{letter}:\\"));
+                    Button::new(
+                        SharedString::from(format!("acc-drive-{}", account.id)),
+                        format!("{} ({letter}:)", t!("cloud.mount_open_drive")),
+                    )
+                    .icon(Icon::Drive)
+                    .variant(ButtonVariant::Primary)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open_path_in_active_tab(drive_path.clone(), window, cx);
+                    }))
+                } else {
+                    Button::new(
+                        SharedString::from(format!("acc-mount-{}", account.id)),
+                        t!("cloud.mount_short").into_owned(),
+                    )
+                    .icon(Icon::Drive)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if winfsp_installed {
+                            if let Some(s) = CloudStore::global(cx) {
+                                s.read(cx).set_mount(id_mount.clone(), true, pref_letter);
+                            }
+                        } else {
+                            this.open_cloud_account_settings(id_mount.clone(), false, window, cx);
+                        }
+                    }))
+                };
+
                 acc_card = acc_card.child(
                     div()
                         .p(theme::s_12())
@@ -544,6 +599,7 @@ impl Workspace {
                                 .flex()
                                 .items_center()
                                 .gap(theme::s_8())
+                                .child(mount_btn)
                                 .child(
                                     Button::new(
                                         SharedString::from(format!("acc-online-{}", account.id)),
@@ -578,6 +634,33 @@ impl Workspace {
                                         this.open_cloud_account(id_manage.clone(), false, window, cx);
                                     })),
                                 ),
+                        ),
+                );
+            }
+            if !winfsp_installed {
+                acc_card = acc_card.child(
+                    div()
+                        .px(theme::s_12())
+                        .pb(theme::s_12())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme::s_12())
+                        .child(
+                            div()
+                                .text_size(theme::fs_12())
+                                .text_color(theme::diff_changed())
+                                .child(t!("cloud.mount_winfsp_missing").into_owned()),
+                        )
+                        .child(
+                            Button::new(
+                                "overview-install-winfsp",
+                                t!("cloud.mount_install_winfsp").into_owned(),
+                            )
+                            .icon(Icon::External)
+                            .on_click(|_, _, _| {
+                                open_web_url(drivecraft_core::WINFSP_URL);
+                            }),
                         ),
                 );
             }
@@ -1055,6 +1138,7 @@ impl Workspace {
                         {
                             let drive_path = std::path::PathBuf::from(format!("{letter}:\\"));
                             let drive_label = format!("{} ({letter}:)", info.volume_name);
+                            let id_unmount = account.id.clone();
                             mount_card = mount_card.child(
                                 div()
                                     .px(theme::s_12())
@@ -1071,20 +1155,43 @@ impl Workspace {
                                             .child(drive_label),
                                     )
                                     .child(
-                                        Button::new(
-                                            "acc-open-mount",
-                                            t!("cloud.mount_open_drive").into_owned(),
-                                        )
-                                        .icon(Icon::Drive)
-                                        .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, window, cx| {
-                                                this.open_path_in_active_tab(
-                                                    drive_path.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            },
-                                        )),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(theme::s_8())
+                                            .child(
+                                                Button::new(
+                                                    "acc-open-mount",
+                                                    t!("cloud.mount_open_drive").into_owned(),
+                                                )
+                                                .icon(Icon::Drive)
+                                                .variant(ButtonVariant::Primary)
+                                                .on_click(cx.listener(
+                                                    move |this, _: &ClickEvent, window, cx| {
+                                                        this.open_path_in_active_tab(
+                                                            drive_path.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            )
+                                            .child(
+                                                Button::new(
+                                                    "acc-unmount-drive",
+                                                    t!("cloud.unmount_short").into_owned(),
+                                                )
+                                                .icon(Icon::Power)
+                                                .on_click(move |_, _, cx| {
+                                                    if let Some(s) = CloudStore::global(cx) {
+                                                        s.read(cx).set_mount(
+                                                            id_unmount.clone(),
+                                                            false,
+                                                            mount_letter,
+                                                        );
+                                                    }
+                                                }),
+                                            ),
                                     ),
                             );
                         } else if let Some(err) = info.error {

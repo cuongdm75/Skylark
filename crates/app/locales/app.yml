@@ -11974,3 +11974,35 @@ cloud.mount_install_winfsp:
   es: Descargar WinFsp
   pt-BR: Baixar WinFsp
   ja: WinFsp をダウンロード
+cloud.mount_action:
+  en: Mount as virtual drive
+  zh-TW: 掛載為虛擬磁碟機
+  zh-CN: 挂载为虚拟驱动器
+  de: Als virtuelles Laufwerk einbinden
+  es: Montar como unidad virtual
+  pt-BR: Montar como unidade virtual
+  ja: 仮想ドライブとしてマウント
+cloud.mount_short:
+  en: Mount drive
+  zh-TW: 掛載磁碟機
+  zh-CN: 挂载驱动器
+  de: Laufwerk einbinden
+  es: Montar unidad
+  pt-BR: Montar unidade
+  ja: ドライブをマウント
+cloud.unmount_action:
+  en: Unmount virtual drive
+  zh-TW: 卸載虛擬磁碟機
+  zh-CN: 卸载虚拟驱动器
+  de: Virtuelles Laufwerk trennen
+  es: Desmontar unidad virtual
+  pt-BR: Desmontar unidade virtual
+  ja: 仮想ドライブをマウント解除
+cloud.unmount_short:
+  en: Unmount
+  zh-TW: 卸載
+  zh-CN: 卸载
+  de: Trennen
+  es: Desmontar
+  pt-BR: Desmontar
+  ja: マウント解除
