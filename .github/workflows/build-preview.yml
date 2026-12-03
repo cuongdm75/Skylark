@@ -20,7 +20,7 @@ env:
 
 jobs:
   build-preview:
-    name: Build & Package Windows x64 Preview
+    name: Build & Package Windows x64 Installer + Portable
     runs-on: windows-latest
     timeout-minutes: 90
 
@@ -36,6 +36,9 @@ jobs:
           rustup show
           rustc --version
           cargo --version
+
+      - name: Install Inno Setup 6.7.4
+        uses: ./.github/actions/install-inno-setup
 
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
@@ -58,14 +61,15 @@ jobs:
         shell: pwsh
         run: cargo build --release -p arke-app
 
-      - name: Package portable Windows preview zip & SHA-256
+      - name: Package Windows Installer (.exe), Portable Zip & SHA-256
+        id: pkg
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
 
-          $appExe = "target\release\arke.exe"
+          $appExe = (Resolve-Path "target\release\arke.exe").Path
           if (-not (Test-Path $appExe)) {
-            throw "Expected release binary not found at $appExe"
+            throw "Expected release binary not found at target\release\arke.exe"
           }
 
           $rcloneCandidates = @(
@@ -78,8 +82,20 @@ jobs:
           $rcloneExe = ($rcloneCandidates | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).FullName
           Write-Host "Using SHA-256-verified rclone.exe: $rcloneExe"
 
-          $stageDir = "dist\Skylark-windows-x64-preview"
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+            $innoVer = $ver
+          } else {
+            $ver = "preview"
+            $innoVer = "0.0.1"
+          }
+
           if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
+          New-Item -ItemType Directory -Path "dist" | Out-Null
+
+          # 1. Portable ZIP
+          $portableBase = "Skylark-$ver-windows-x64-portable"
+          $stageDir = Join-Path "dist" $portableBase
           New-Item -ItemType Directory -Path $stageDir | Out-Null
 
           Copy-Item $appExe (Join-Path $stageDir "Skylark.exe")
@@ -88,23 +104,59 @@ jobs:
           Copy-Item "LICENSE" (Join-Path $stageDir "LICENSE")
           Copy-Item "THIRD_PARTY_NOTICES.md" (Join-Path $stageDir "THIRD_PARTY_NOTICES.md")
 
-          $zipPath = "dist\Skylark-windows-x64-preview.zip"
+          $zipName = "$portableBase.zip"
+          $zipPath = Join-Path "dist" $zipName
           Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
 
-          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $shaPath = "$zipPath.sha256"
-          "$hash  Skylark-windows-x64-preview.zip" | Set-Content -Path $shaPath -NoNewline -Encoding ascii
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipShaPath = "$zipPath.sha256"
+          "$zipHash  $zipName" | Set-Content -Path $zipShaPath -NoNewline -Encoding ascii
 
-          Get-Item $zipPath, $shaPath | Format-List Name, Length, FullName
-          Get-Content $shaPath
+          # 2. Inno Setup Windows Installer (.exe)
+          $iscc = $env:ISCC
+          if (-not $iscc -or -not (Test-Path $iscc)) {
+            $isccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($isccCmd) {
+              $iscc = $isccCmd.Source
+            } else {
+              throw "ISCC.exe not found after install-inno-setup"
+            }
+          }
 
-      - name: Upload Windows preview artifact
+          $setupBase = "Skylark-$ver-windows-x64-setup"
+          $distAbs = (Resolve-Path "dist").Path
+          & $iscc "/DMyAppVersion=$innoVer" "/DOutputName=$setupBase" "/DSourceExe=$appExe" "/DSourceRclone=$rcloneExe" "/O$distAbs" "installer\skylark.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+
+          $setupName = "$setupBase.exe"
+          $setupPath = Join-Path "dist" $setupName
+          if (-not (Test-Path $setupPath)) {
+            throw "Expected installer not found at $setupPath"
+          }
+
+          $setupHash = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupShaPath = "$setupPath.sha256"
+          "$setupHash  $setupName" | Set-Content -Path $setupShaPath -NoNewline -Encoding ascii
+
+          Get-Item $setupPath, $setupShaPath, $zipPath, $zipShaPath | Format-List Name, Length, FullName
+
+          "ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_path=$setupPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_sha_path=$setupShaPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_sha_path=$zipShaPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Skylark-windows-x64-preview
+          name: Skylark-${{ steps.pkg.outputs.ver }}-windows-x64
           path: |
-            dist/Skylark-windows-x64-preview.zip
-            dist/Skylark-windows-x64-preview.zip.sha256
+            ${{ steps.pkg.outputs.setup_path }}
+            ${{ steps.pkg.outputs.setup_sha_path }}
+            ${{ steps.pkg.outputs.zip_path }}
+            ${{ steps.pkg.outputs.zip_sha_path }}
           if-no-files-found: error
           retention-days: 30
 
@@ -113,29 +165,37 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          SETUP_PATH: ${{ steps.pkg.outputs.setup_path }}
+          SETUP_SHA_PATH: ${{ steps.pkg.outputs.setup_sha_path }}
+          ZIP_PATH: ${{ steps.pkg.outputs.zip_path }}
+          ZIP_SHA_PATH: ${{ steps.pkg.outputs.zip_sha_path }}
         run: |
           $ErrorActionPreference = 'Stop'
 
-          $zip = "dist\Skylark-windows-x64-preview.zip"
-          $sha = "dist\Skylark-windows-x64-preview.zip.sha256"
           $shortSha = $env:GITHUB_SHA.Substring(0, 7)
-          $shaLine = (Get-Content $sha -Raw).Trim()
+          $setupShaLine = (Get-Content $env:SETUP_SHA_PATH -Raw).Trim()
+          $zipShaLine = (Get-Content $env:ZIP_SHA_PATH -Raw).Trim()
 
           $notesLines = if ($env:GITHUB_REF -like "refs/tags/v*") {
             $tag = $env:GITHUB_REF_NAME
-            $title = "Skylark $tag (Windows x64)"
+            $title = "Skylark $tag"
             $isPrerelease = $false
             @(
-              "Portable Windows x64 release of **Skylark** (``$tag``, commit ``$shortSha``)."
+              "Windows x64 release of **Skylark** (``$tag``, commit ``$shortSha``)."
               ""
-              "### Contents"
-              "- ``Skylark.exe`` (unified GPUI Windows Explorer + multi-cloud sync)"
+              "### Downloads"
+              "- **Installer (Recommended)**: ``$(Split-Path $env:SETUP_PATH -Leaf)`` — per-user Windows installer (no UAC required), Start Menu & optional Desktop shortcut, clean Explorer registry restore on uninstall."
+              "- **Portable ZIP**: ``$(Split-Path $env:ZIP_PATH -Leaf)`` — extract and run ``Skylark.exe`` directly."
+              ""
+              "### Included"
+              "- ``Skylark.exe`` (unified GPUI Windows Explorer + multi-cloud virtual drives, online browsing & selective 2-way sync)"
               "- ``rclone.exe`` (v1.76.0, SHA-256 verified at build time)"
               "- ``README.md``, ``LICENSE``, ``THIRD_PARTY_NOTICES.md``"
               ""
               "### SHA-256"
               "``````text"
-              $shaLine
+              $setupShaLine
+              $zipShaLine
               "``````"
             )
           } else {
@@ -145,14 +205,14 @@ jobs:
             @(
               "Rolling Windows x64 preview build of **Skylark** from ``main`` (commit ``$shortSha``, run #$env:GITHUB_RUN_NUMBER)."
               ""
-              "### Contents"
-              "- ``Skylark.exe`` (unified GPUI Windows Explorer + multi-cloud sync)"
-              "- ``rclone.exe`` (v1.76.0, SHA-256 verified at build time)"
-              "- ``README.md``, ``LICENSE``, ``THIRD_PARTY_NOTICES.md``"
+              "### Downloads"
+              "- **Installer (Recommended)**: ``$(Split-Path $env:SETUP_PATH -Leaf)``"
+              "- **Portable ZIP**: ``$(Split-Path $env:ZIP_PATH -Leaf)``"
               ""
               "### SHA-256"
               "``````text"
-              $shaLine
+              $setupShaLine
+              $zipShaLine
               "``````"
             )
           }
@@ -163,12 +223,13 @@ jobs:
           $exists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = 'Stop'
 
+          $assets = @($env:SETUP_PATH, $env:SETUP_SHA_PATH, $env:ZIP_PATH, $env:ZIP_SHA_PATH)
           $extraArgs = @()
           if ($isPrerelease) { $extraArgs += "--prerelease" }
 
           if ($exists) {
-            gh release upload $tag $zip $sha --clobber
+            gh release upload $tag @assets --clobber
             gh release edit $tag --title $title --notes $notes --target $env:GITHUB_SHA @extraArgs
           } else {
-            gh release create $tag $zip $sha --title $title --notes $notes --target $env:GITHUB_SHA @extraArgs
+            gh release create $tag @assets --title $title --notes $notes --target $env:GITHUB_SHA @extraArgs
           }
